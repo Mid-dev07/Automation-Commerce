@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { renderPublicPage } from "../mail-automation/public-page.mjs";
+import { handlePanel } from "../mail-automation/owner-ui.mjs";
 
 test("public SeitonMail page renders a practical Indonesian mailbox flow", async () => {
   const response = renderPublicPage("abc123de");
@@ -50,4 +51,27 @@ test("public copy feedback is routed to the visible inbox status while inbox is 
 
   assert.match(html, /const destination=\$\("inboxView"\).*?"inboxStatus":"status"/);
   assert.match(html, /setStatus\("Berhasil disalin\.",false,destination\)/);
+});
+
+test("owner panel handlePanel returns rendered HTML document without double-wrapping Response", async () => {
+  const mockEnv = {
+    MAIL_DB: {
+      prepare() {
+        return {
+          async first() {
+            return { id: "owner" };
+          }
+        };
+      }
+    }
+  };
+  const response = await handlePanel(new Request("https://mail.seiton.biz.id/owner"), mockEnv);
+  const body = await response.text();
+
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("Content-Type") || "", /text\/html/i);
+  assert.doesNotMatch(body, /\[object Response\]/);
+  assert.match(body, /^<!doctype html>/i);
+  assert.match(body, /id="loginForm"/);
+  assert.match(body, /id="createMachineTokenForm"/);
 });

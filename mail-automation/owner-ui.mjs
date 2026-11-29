@@ -573,28 +573,16 @@ input:focus,select:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(18
 </main><script nonce="${nonce}">window.MAIL_SETUP_MODE=${mode};</script><script nonce="${nonce}">${CLIENT_SCRIPT}</script></body></html>`;
   return new Response(html, {
     status: 200,
-    headers: {
+    headers: securityHeaders({
       "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-      "X-Content-Type-Options": "nosniff",
-      "X-Frame-Options": "DENY",
-      "Referrer-Policy": "no-referrer",
-      "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
       "X-Robots-Tag": "noindex, nofollow",
       "Content-Security-Policy": "default-src 'none'; style-src 'nonce-" + nonce + "'; script-src 'nonce-" + nonce + "'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-    }
+    })
   });
 }
 async function handlePanel(request, env) {
   const nonce = randomHex(32);
-  const html = renderPanel(nonce, await hasOwner(env));
-  return new Response(html, {
-    status: 200,
-    headers: securityHeaders({
-      "Content-Type": "text/html; charset=utf-8",
-      "Content-Security-Policy": "default-src 'none'; style-src 'nonce-" + nonce + "'; script-src 'nonce-" + nonce + "'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-    })
-  });
+  return renderPanel(nonce, await hasOwner(env));
 }
 
 export {
