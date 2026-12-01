@@ -493,4 +493,18 @@ test("origin backCallback survives quantity changes, DITOLAK history shows re-up
   assert.ok(safe.text.length <= 1024);
   assert.equal(safe.parseMode, null);
   assert.ok(!safe.text.includes("<blockquote>") && !safe.text.includes("<b>"));
+
+  // 4. Selecting Akun Muse 31B (MUSE-STARTER) routes buyer directly to Telegram Admin button
+  const muse31b = renderProductCheckoutScreen({
+    product: { sku: "MUSE-STARTER", name: "Akun Muse 31B", price: 50000, stock: 100 },
+    qty: 1,
+    availableMethods: ["QRIS", "USDT"],
+    intlConfig: { admin_telegram_username: "seiton_admin", usd_exchange_rate: 16000 },
+    backCallback: "cat:page:0",
+    lang: "id"
+  });
+  const muse31bButtons = muse31b.inlineKeyboard.inline_keyboard.flat();
+  const adminBtn = muse31bButtons.find((b) => typeof b.url === "string" && b.url.startsWith("https://t.me/seiton_admin?text="));
+  assert.ok(adminBtn, "31B product screen must show direct Telegram Admin URL button");
+  assert.ok(!muse31bButtons.some((b) => String(b.callback_data || "").startsWith("chk:pay:")), "31B must not show bot auto-checkout payment buttons");
 });

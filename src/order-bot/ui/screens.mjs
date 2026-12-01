@@ -12,7 +12,13 @@ import {
   renderHint,
   truncateText
 } from "./formatters.mjs";
-import { convertIdrToUsdt, formatDualPrice, normalizeLang } from "./i18n.mjs";
+import {
+  buildAdminDirectOrderUrl,
+  convertIdrToUsdt,
+  formatDualPrice,
+  isDirectAdminOrderProduct,
+  normalizeLang
+} from "./i18n.mjs";
 import {
   buildCatalogInlineKeyboard,
   buildCatalogKeypadKeyboard,
@@ -215,6 +221,60 @@ export function renderProductCheckoutScreen(
   env = {}
 ) {
   const isEn = normalizeLang(lang) === "en";
+  if (isDirectAdminOrderProduct(product)) {
+    const unitPrice = Math.max(0, Number(product.price) || 0);
+    const showDual = isEn || availableMethods.includes("USDT") || availableMethods.includes("PAYPAL");
+    const unitPriceText = showDual
+      ? `${formatRp(unitPrice)} (≈ ${convertIdrToUsdt(unitPrice, intlConfig?.usd_exchange_rate)} USDT)`
+      : formatRp(unitPrice);
+    const adminUrl = buildAdminDirectOrderUrl(env, intlConfig, product, lang);
+    const cardLines = [
+      "<b>" + escapeHtml(truncateText(product.name || product.sku, 100)) + "</b>",
+      "• SKU: <code>" + escapeHtml(product.sku) + "</code>",
+      (isEn ? "• Price: <b>" : "• Harga: <b>") + escapeHtml(unitPriceText) + "</b>"
+    ];
+    if (product.description) {
+      cardLines.push((isEn ? "• Details: " : "• Detail: ") + escapeHtml(truncateText(product.description, 180)));
+    }
+    cardLines.push(
+      "",
+      isEn
+        ? "💬 <b>Direct Admin Order:</b> This product is ordered and processed directly with our Telegram Admin."
+        : "💬 <b>Pemesanan Langsung via Admin:</b> Produk ini dipesan &amp; diproses langsung melalui chat Telegram Admin."
+    );
+    const text = [
+      isEn ? "💬 <b>Order via Telegram Admin</b>" : "💬 <b>Pesan Langsung ke Admin Telegram</b>",
+      "",
+      renderBlockquote(cardLines),
+      "",
+      renderHint(
+        isEn
+          ? "Tap the button below to chat directly with Admin on Telegram."
+          : "Ketuk tombol di bawah untuk langsung terhubung ke Telegram Admin."
+      )
+    ].join("\n");
+    return {
+      text,
+      parseMode: "HTML",
+      clampedQty: 1,
+      inlineKeyboard: {
+        inline_keyboard: [
+          [
+            {
+              text: isEn ? "💬 Chat Admin Telegram — Order Now ↗" : "💬 Chat Admin Telegram — Pesan Sekarang ↗",
+              url: adminUrl,
+              style: "success"
+            }
+          ],
+          [
+            { text: isEn ? "⬅️ Back" : "⬅️ Kembali", callback_data: backCallback || "cat:page:0", style: "primary" },
+            { text: isEn ? "🏠 Home" : "🏠 Beranda", callback_data: "nav:home", style: "primary" }
+          ]
+        ]
+      }
+    };
+  }
+
   const maxQty = product.stock === null ? null : Math.max(0, Number(product.stock) || 0);
   const canBuy = maxQty === null || maxQty > 0;
   const clampedQty = canBuy

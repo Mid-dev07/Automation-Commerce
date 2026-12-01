@@ -20,6 +20,7 @@ import {
 } from "../../qris.mjs";
 import {
   digitalCategoryForSku,
+  formatMuseAccountTxt,
   listDigitalStockD1,
   markDigitalDeliveredD1,
   getDigitalOrderD1,
@@ -3958,7 +3959,7 @@ async function approvePaymentAndIssueTicket(env, reference, actor = "telegram-ad
   return { row:r, receiptCode, ticketUrl };
 }
 function digitalStockSku(category) {
-  return category === "muse_starter" ? "MUSE-STARTER"
+  return category === "muse_starter" ? "MUSE-1"
     : category === "muse_bisnis" ? "MUSE-BISNIS" : "";
 }
 function digitalStockCoordinator(env, category) {
@@ -4004,15 +4005,17 @@ async function deliverDigitalProductAfterPayment(env, orderId) {
 
     if (creds.linkInbox) {
       const jenisAkun = String(creds.akunMuse || creds.note || order.product_name || "Akun Muse 1B").replace(/[\r\n]+/g, " ").trim();
-      const txtContent = [
-        "jenis akun,email,link inbox",
-        `${jenisAkun},${creds.email},${creds.linkInbox}`
-      ].join("\n") + "\n";
+      const txtContent = formatMuseAccountTxt({
+        orderId: order.order_id,
+        jenisAkun,
+        email: creds.email,
+        linkInbox: creds.linkInbox
+      });
       const caption = [
         "✅ PEMBAYARAN LUNAS — AKUN MUSE SEITON.ID",
         "Order: " + order.order_id,
         "Produk: " + String(order.product_name || (category === "muse_starter" ? "Akun Muse 1B" : "Paket Muse Bisnis")),
-        "Detail akun terlampir dalam file .txt di atas (jenis akun,email,link inbox). Langsung gunakan akun Anda tanpa perlu chat admin."
+        "Detail akun lengkap terlampir pada file .txt di atas. Langsung gunakan akun Anda tanpa perlu chat admin."
       ].join("\n");
       await sendTelegramDocument(
         env,

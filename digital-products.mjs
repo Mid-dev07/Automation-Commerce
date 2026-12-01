@@ -1,16 +1,39 @@
 const CATEGORIES = new Set(["muse_starter", "muse_bisnis"]);
 const PRODUCT_SKU = {
-  muse_starter: "MUSE-STARTER",
+  muse_starter: "MUSE-1",
   muse_bisnis: "MUSE-BISNIS"
 };
 export const CATEGORY_SKUS = Object.freeze({
-  muse_starter: Object.freeze(["MUSE-1", "MUSE-STARTER"]),
+  muse_starter: Object.freeze(["MUSE-1"]),
   muse_bisnis: Object.freeze(["MUSE-BISNIS"])
 });
 const PRODUCT_LABEL = {
   muse_starter: "Akun Muse 1B",
   muse_bisnis: "Paket Muse Bisnis (Full Setup)"
 };
+
+export function formatMuseAccountTxt({ orderId = "-", jenisAkun = "Akun Muse 1B", email = "-", linkInbox = "-" } = {}) {
+  const safeOrder = clean(orderId, 80) || "-";
+  const safeType = clean(jenisAkun, 120).replace(/[\r\n]+/g, " ") || "Akun Muse 1B";
+  const safeEmail = clean(email, 254).replace(/[\r\n]+/g, "") || "-";
+  const safeLink = clean(linkInbox, 500).replace(/[\r\n]+/g, "") || "-";
+  return [
+    "========================================",
+    "        DETAIL AKUN MUSE — SEITON.ID",
+    "========================================",
+    `Order ID   : ${safeOrder}`,
+    `Jenis Akun : ${safeType}`,
+    `Email      : ${safeEmail}`,
+    `Link Inbox : ${safeLink}`,
+    "========================================",
+    "Panduan Singkat:",
+    "1. Login ke Muse AI memakai Email di atas.",
+    "2. Buka Link Inbox di browser untuk menerima kode OTP / verifikasi.",
+    "3. Simpan file ini baik-baik dan jangan bagikan ke orang lain.",
+    "========================================",
+    ""
+  ].join("\n");
+}
 
 export function digitalCategoryForSku(skuValue) {
   const sku = clean(skuValue, 40).toUpperCase();
