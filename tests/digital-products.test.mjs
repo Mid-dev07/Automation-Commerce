@@ -3,10 +3,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import {
+  digitalCategoryForSku,
   normalizeDigitalCategory,
   parseDigitalStockLines,
   parseMuseBusinessSetupInput,
   addDigitalStockD1,
+  claimDigitalStockD1,
   deleteDigitalStockD1,
   createOtpPortalAccess
 } from "../digital-products.mjs";
@@ -68,23 +70,34 @@ test("OTP portal URL must match the production private portal origin", async () 
   );
 });
 
-test("Muse CSV (@seiton.my.id + direct linkInbox) syncs catalog_products stock & active state and supports delete", async () => {
+test("Muse CSV (@seiton.my.id + direct linkInbox) syncs MUSE-1 & MUSE-STARTER stock, claims paid MUSE-1 order, and supports delete", async () => {
+  assert.equal(digitalCategoryForSku("MUSE-1"), "muse_starter");
+  assert.equal(digitalCategoryForSku("MUSE-STARTER"), "muse_starter");
+  assert.equal(digitalCategoryForSku("MUSE-BISNIS"), "muse_bisnis");
+  assert.equal(digitalCategoryForSku("G-001"), null);
+
   const parsed = parseDigitalStockLines(
-    "akun muse,email,link inbox\nMuse Alpha,a1b2c3d4@seiton.my.id,https://mail.seiton.biz.id/inbox/a1b2c3d4",
+    "jenis akun,email,link inbox\nMuse 1B,a1b2c3d4@seiton.my.id,https://mail.seiton.biz.id/inbox/a1b2c3d4",
     "muse_starter"
   );
   assert.equal(parsed.length, 1);
-  assert.equal(parsed[0].akunMuse, "Muse Alpha");
+  assert.equal(parsed[0].akunMuse, "Muse 1B");
   assert.equal(parsed[0].email, "a1b2c3d4@seiton.my.id");
   assert.equal(parsed[0].linkInbox, "https://mail.seiton.biz.id/inbox/a1b2c3d4");
 
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec(readFileSync(new URL("../migrations/0001_transaction_core.sql", import.meta.url), "utf8"));
   sqlite.exec(readFileSync(new URL("../migrations/0010_digital_products.sql", import.meta.url), "utf8"));
+  sqlite.exec(
+    "INSERT INTO catalog_products(sku,name,price,stock,active,photo_url,description,updated_at) " +
+    "VALUES('MUSE-1','Akun Muse 1B',10000,0,0,'','','2026-12-01T00:00:00.000Z')"
+  );
 
   const runStmt = (sql, params) => {
     const stmt = sqlite.prepare(sql);
-    if (/^\s*SELECT/i.test(sql)) return { success: true, results: stmt.all(...params), meta: { changes: 0 } };
+    if (/^\s*SELECT/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+      return { success: true, results: stmt.all(...params), meta: { changes: 0 } };
+    }
     const info = stmt.run(...params);
     return { success: true, results: [], meta: { changes: Number(info.changes || 0) } };
   };
@@ -97,7 +110,7 @@ test("Muse CSV (@seiton.my.id + direct linkInbox) syncs catalog_products stock &
       if (!row) return null;
       return col ? row[col] : row;
     },
-    async all() { return { success: true, results: sqlite.prepare(sql).all(...params) }; },
+    async all() { return runStmt(sql, params); },
     async run() { return runStmt(sql, params); }
   });
   const db = {
@@ -115,20 +128,36 @@ test("Muse CSV (@seiton.my.id + direct linkInbox) syncs catalog_products stock &
   const added = await addDigitalStockD1(
     env,
     "muse_starter",
-    "Muse Alpha,a1b2c3d4@seiton.my.id,https://mail.seiton.biz.id/inbox/a1b2c3d4",
+    "Muse 1B,a1b2c3d4@seiton.my.id,https://mail.seiton.biz.id/inbox/a1b2c3d4\nMuse 1B,b2c3d4e5@seiton.my.id,https://mail.seiton.biz.id/inbox/b2c3d4e5",
     "system:muse-sync"
   );
-  assert.equal(added.added, 1);
-  assert.equal(added.available, 1);
+  assert.equal(added.added, 2);
+  assert.equal(added.available, 2);
 
-  const prodAfterAdd = sqlite.prepare("SELECT stock, active FROM catalog_products WHERE sku='MUSE-STARTER'").get();
-  assert.equal(Number(prodAfterAdd.stock), 1);
-  assert.equal(Number(prodAfterAdd.active), 1);
+  const muse1AfterAdd = sqlite.prepare("SELECT stock, active FROM catalog_products WHERE sku='MUSE-1'").get();
+  const starterAfterAdd = sqlite.prepare("SELECT stock, active FROM catalog_products WHERE sku='MUSE-STARTER'").get();
+  assert.equal(Number(muse1AfterAdd.stock), 2);
+  assert.equal(Number(muse1AfterAdd.active), 1);
+  assert.equal(Number(starterAfterAdd.stock), 2);
+  assert.equal(Number(starterAfterAdd.active), 1);
 
-  const removed = await deleteDigitalStockD1(env, "muse_starter", "a1b2c3d4@seiton.my.id", "system:muse-sync");
+  // Paid MUSE-1 order claims 1 account from muse_starter pool and auto-decrements MUSE-1 stock to 1
+  sqlite.exec(
+    "INSERT INTO orders(order_id,idempotency_key,created_at,created_ms,channel,customer_id,customer_name,sku,product_name,quantity,unit_price,subtotal,shipping,total,payment_method,status,payment_confirmation_status,updated_at) " +
+    "VALUES('ORD-MUSE1-TEST','idem-m1','2026-12-01T00:00:00Z',1000,'telegram','777','Buyer','MUSE-1','Akun Muse 1B',1,10000,10000,0,10000,'QRIS','DIBAYAR','DISETUJUI','2026-12-01T00:00:00Z')"
+  );
+  const claimed = await claimDigitalStockD1(env, "muse_starter", "ORD-MUSE1-TEST");
+  assert.equal(claimed.status, "CLAIMED");
+  assert.equal(claimed.credentials.akunMuse, "Muse 1B");
+  assert.equal(claimed.credentials.linkInbox, "https://mail.seiton.biz.id/inbox/a1b2c3d4");
+
+  const muse1AfterClaim = sqlite.prepare("SELECT stock, active FROM catalog_products WHERE sku='MUSE-1'").get();
+  assert.equal(Number(muse1AfterClaim.stock), 1);
+
+  const removed = await deleteDigitalStockD1(env, "muse_starter", "b2c3d4e5@seiton.my.id", "system:muse-sync");
   assert.equal(removed.removed, true);
 
-  const prodAfterDel = sqlite.prepare("SELECT stock, active FROM catalog_products WHERE sku='MUSE-STARTER'").get();
-  assert.equal(Number(prodAfterDel.stock), 0);
-  assert.equal(Number(prodAfterDel.active), 0);
+  const muse1AfterDel = sqlite.prepare("SELECT stock, active FROM catalog_products WHERE sku='MUSE-1'").get();
+  assert.equal(Number(muse1AfterDel.stock), 0);
+  assert.equal(Number(muse1AfterDel.active), 0);
 });

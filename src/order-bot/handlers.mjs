@@ -19,6 +19,7 @@ import {
   evaluateQrisReceipt
 } from "../../qris.mjs";
 import {
+  digitalCategoryForSku,
   listDigitalStockD1,
   markDigitalDeliveredD1,
   getDigitalOrderD1,
@@ -665,21 +666,24 @@ async function handleTelegram(request, env, ctx) {
         if(!found)throw new Error("Pesanan tidak ditemukan.");
         const paid=String(found.order?.payment_confirmation_status||"").toUpperCase()==="DISETUJUI";
         let receiptSent=true;
+        let approvedResult = null;
         if(!paid) {
-          const approved=await approvePaymentAndIssueTicket(env,reference,"telegram:"+customerId);
-          try{await sendPickupReceipt(env,String(approved.row[3]),approved.row,String(approved.row[0]),approved.receiptCode);}
-          catch(error){receiptSent=false;console.error(JSON.stringify({level:"error",event:"telegram_receipt_delivery",order_id:approved.row[0],message:error.message}));}
-          if(!approved.alreadyApproved) {
-            try {
-              await sendVerifiedProductClaimToCustomer(env, String(approved.row[3]), approved.row, approved.receiptCode, {
-                proofFileId: String(approved.row[14] || ""),
-                proofType: String(approved.row[15] || ""),
-                actor: "telegram:" + customerId
-              });
-            } catch {}
-          }
+          approvedResult=await approvePaymentAndIssueTicket(env,reference,"telegram:"+customerId);
+          try{await sendPickupReceipt(env,String(approvedResult.row[3]),approvedResult.row,String(approvedResult.row[0]),approvedResult.receiptCode);}
+          catch(error){receiptSent=false;console.error(JSON.stringify({level:"error",event:"telegram_receipt_delivery",order_id:approvedResult.row[0],message:error.message}));}
         }
         const delivered=await deliverDigitalProductAfterPayment(env,String(found.order.order_id));
+        const autoDelivered = Boolean(delivered?.handled && (delivered.status === "DELIVERED" || delivered.status === "ALREADY_DELIVERED"));
+        if(approvedResult && !approvedResult.alreadyApproved) {
+          try {
+            await sendVerifiedProductClaimToCustomer(env, String(approvedResult.row[3]), approvedResult.row, approvedResult.receiptCode, {
+              proofFileId: String(approvedResult.row[14] || ""),
+              proofType: String(approvedResult.row[15] || ""),
+              actor: "telegram:" + customerId,
+              autoDelivered
+            });
+          } catch {}
+        }
         const status=delivered.status||"PAYMENT_APPROVED";
         await sendTelegram(env,chatId,"✅ Perintah /approve selesai untuk "+found.order.order_id+".\nStatus produk: "+status+(receiptSent?"":"\nResi belum terkirim."));
       } catch(error) {
@@ -1263,7 +1267,7 @@ async function deleteCatalogProduct(env, sku) {
   if (!response.ok) throw new Error("Gagal menghapus produk (" + response.status + "): " + (await response.text()).slice(0,400));
   return { sku: normalizedSku, row: index + 2 };
 }
-async function sendVerifiedProductClaimToCustomer(env, customerId, orderRow, receiptCode, { proofFileId = "", proofType = "", actor = "auto" } = {}) {
+async function sendVerifiedProductClaimToCustomer(env, customerId, orderRow, receiptCode, { proofFileId = "", proofType = "", actor = "auto", autoDelivered = false } = {}) {
   const orderId = String(orderRow?.[0] || "");
   const customerName = String(orderRow?.[4] || "Pelanggan");
   const product = String(orderRow?.[5] || "-");
@@ -1275,27 +1279,31 @@ async function sendVerifiedProductClaimToCustomer(env, customerId, orderRow, rec
     loadIntlPaymentConfig(env)
   ]);
   const lang = normalizeLang(langPref?.lang);
-  const screen = renderVerifiedClaimScreen(
-    {
-      orderId,
-      product,
-      quantity,
-      total,
-      paymentMethod,
-      receiptCode: String(receiptCode || orderRow?.[18] || "-"),
-      config: intlConfig,
-      lang
-    },
-    env
-  );
   await clearPendingProofOrder(env, customerId);
-  await sendTelegram(env, String(customerId), screen.text, screen.replyMarkup, { parseMode: screen.parseMode });
+  if (!autoDelivered) {
+    const screen = renderVerifiedClaimScreen(
+      {
+        orderId,
+        product,
+        quantity,
+        total,
+        paymentMethod,
+        receiptCode: String(receiptCode || orderRow?.[18] || "-"),
+        config: intlConfig,
+        lang
+      },
+      env
+    );
+    await sendTelegram(env, String(customerId), screen.text, screen.replyMarkup, { parseMode: screen.parseMode });
+  }
 
   const admins = String(env.ADMIN_CHAT_ID || "").split(",").map(v => v.trim()).filter(Boolean);
   for (const adminId of admins) {
     try {
       const adminCaption = [
-        "✅ <b>PEMBAYARAN TERVERIFIKASI — SIAP KLAIM PRODUK</b>",
+        autoDelivered
+          ? "✅ <b>PEMBAYARAN TERVERIFIKASI — AKUN DIGITAL TERKIRIM OTOMATIS</b>"
+          : "✅ <b>PEMBAYARAN TERVERIFIKASI — SIAP KLAIM PRODUK</b>",
         "━━━━━━━━━━━━━━━━━━━━━━",
         `• <b>Order:</b> <code>${escapeHtml(orderId)}</code>`,
         `• <b>Pembeli:</b> ${escapeHtml(customerName)} (<code>${escapeHtml(String(customerId))}</code>)`,
@@ -1305,7 +1313,9 @@ async function sendVerifiedProductClaimToCustomer(env, customerId, orderRow, rec
         `• <b>Kode Klaim / Resi:</b> <code>${escapeHtml(String(receiptCode || orderRow?.[18] || "-"))}</code>`,
         `• <b>Verifikator:</b> <code>${escapeHtml(actor)}</code>`,
         "",
-        "<blockquote>Pembeli telah diarahkan untuk menghubungi Admin guna menerima produk yang dibeli.</blockquote>"
+        autoDelivered
+          ? "<blockquote>File .txt akun digital telah otomatis dikirim ke pembeli (tanpa perlu klaim manual ke Admin).</blockquote>"
+          : "<blockquote>Pembeli telah diarahkan untuk menghubungi Admin guna menerima produk yang dibeli.</blockquote>"
       ].join("\n");
       const adminKeyboard = {
         inline_keyboard: [
@@ -1994,18 +2004,11 @@ async function handleTelegramCallback(env, query, ctx = null) {
       receiptSent = false;
       console.error(JSON.stringify({level:"error",event:"telegram_receipt_delivery",order_id:approved.row[0],message:error.message}));
     }
-    try {
-      await sendVerifiedProductClaimToCustomer(env, String(approved.row[3]), approved.row, approved.receiptCode, {
-        proofFileId: String(approved.row[14] || ""),
-        proofType: String(approved.row[15] || ""),
-        actor: "telegram:" + (userId || chatId)
-      });
-    } catch (claimErr) {
-      console.warn(JSON.stringify({ level: "warn", event: "verified_claim_notice_failed", order_id: approved.row[0], message: String(claimErr?.message || claimErr).slice(0, 120) }));
-    }
     let digitalStatus = "";
+    let autoDelivered = false;
     try {
       const delivered = await deliverDigitalProductAfterPayment(env, String(approved.row[0]));
+      autoDelivered = Boolean(delivered?.handled && (delivered.status === "DELIVERED" || delivered.status === "ALREADY_DELIVERED"));
       if (delivered.handled) digitalStatus = delivered.status === "DELIVERED"
         ? " Kredensial digital telah dikirim."
         : delivered.status === "WAITING_STOCK"
@@ -2019,6 +2022,16 @@ async function handleTelegramCallback(env, query, ctx = null) {
       for (const target of String(env.ADMIN_CHAT_ID || "").split(",").map(v=>v.trim()).filter(Boolean)) {
         try { await sendTelegram(env,target,"⚠️ Pengiriman produk digital tertahan. Order: "+approved.row[0]+". Periksa binding OTP_KV, MUSE_STOCK_ENCRYPTION_KEY, dan status fulfillment."); } catch {}
       }
+    }
+    try {
+      await sendVerifiedProductClaimToCustomer(env, String(approved.row[3]), approved.row, approved.receiptCode, {
+        proofFileId: String(approved.row[14] || ""),
+        proofType: String(approved.row[15] || ""),
+        actor: "telegram:" + (userId || chatId),
+        autoDelivered
+      });
+    } catch (claimErr) {
+      console.warn(JSON.stringify({ level: "warn", event: "verified_claim_notice_failed", order_id: approved.row[0], message: String(claimErr?.message || claimErr).slice(0, 120) }));
     }
     await updateTelegramMessage(env, message, {
       text: "✅ Pembayaran " + approved.row[0] + " berhasil disetujui. " + (receiptSent ? "Resi dan QR pengambilan sudah dikirim." : "Resi tersimpan, tetapi QR gagal dikirim. Pelanggan dapat meminta resi ulang lewat Pesanan Saya.") + digitalStatus,
@@ -2129,7 +2142,7 @@ async function readTelegramCatalogRows(env, range = "Katalog_Produk!A2:G") {
   if (!state.ready) return rows;
   const digital = await listProductsTransactional(env, true);
   const extras = (digital || [])
-    .filter(product => Boolean(product.active) && /^(MUSE-STARTER|MUSE-BISNIS|OTP-SETUP)$/i.test(String(product.sku || "")))
+    .filter(product => Boolean(product.active) && /^(MUSE-1|MUSE-STARTER|MUSE-BISNIS|OTP-SETUP)$/i.test(String(product.sku || "")))
     .map(product => [
       String(product.sku || ""),
       String(product.name || ""),
@@ -2778,14 +2791,19 @@ async function handleAdminPaymentAction(request, env) {
         receiptSent = false;
         console.error(JSON.stringify({level:"error",event:"dashboard_receipt_delivery",order_id:approved.row[0],message:error.message}));
       }
+      let autoDelivered = false;
+      try {
+        const delivered = await deliverDigitalProductAfterPayment(env, String(approved.row[0]));
+        autoDelivered = Boolean(delivered?.handled && (delivered.status === "DELIVERED" || delivered.status === "ALREADY_DELIVERED"));
+      } catch {}
       try {
         await sendVerifiedProductClaimToCustomer(env, String(approved.row[3]), approved.row, approved.receiptCode, {
           proofFileId: String(approved.row[14] || ""),
           proofType: String(approved.row[15] || ""),
-          actor: "web-admin"
+          actor: "web-admin",
+          autoDelivered
         });
       } catch {}
-      try { await deliverDigitalProductAfterPayment(env, String(approved.row[0])); } catch {}
       return json({ok:true,status:"DIBAYAR",receipt_code:approved.receiptCode,receipt_sent:receiptSent});
     }
     if (body.action==="reject") {
@@ -3693,14 +3711,19 @@ async function handlePaymentProofUpload(env, message, chatId, userId) {
     if (qrisAutoMatch && intlConfig.auto_verify_qris_ocr) {
       try {
         const approved = await approvePaymentAndIssueTicket(env, orderId, "auto:qris-ocr");
+        let autoDelivered = false;
         if (!approved.alreadyApproved) {
           try { await sendPickupReceipt(env, String(approved.row[3]), approved.row, String(approved.row[0]), approved.receiptCode); } catch {}
-          try { await deliverDigitalProductAfterPayment(env, String(approved.row[0])); } catch {}
+          try {
+            const delivered = await deliverDigitalProductAfterPayment(env, String(approved.row[0]));
+            autoDelivered = Boolean(delivered?.handled && (delivered.status === "DELIVERED" || delivered.status === "ALREADY_DELIVERED"));
+          } catch {}
         }
         await sendVerifiedProductClaimToCustomer(env, userId, approved.row, approved.receiptCode, {
           proofFileId: fileId,
           proofType: fileType,
-          actor: "auto:qris-ocr"
+          actor: "auto:qris-ocr",
+          autoDelivered
         });
         return;
       } catch (autoErr) {
@@ -3768,14 +3791,19 @@ async function handlePaymentProofUpload(env, message, chatId, userId) {
           ).bind("proof_uid:" + fileUniqueId, String(orderId), new Date().toISOString()).run();
         }
         const approved = await approvePaymentAndIssueTicket(env, orderId, "auto:proof-" + method.toLowerCase());
+        let autoDelivered = false;
         if (!approved.alreadyApproved) {
           try { await sendPickupReceipt(env, String(approved.row[3]), approved.row, String(approved.row[0]), approved.receiptCode); } catch {}
-          try { await deliverDigitalProductAfterPayment(env, String(approved.row[0])); } catch {}
+          try {
+            const delivered = await deliverDigitalProductAfterPayment(env, String(approved.row[0]));
+            autoDelivered = Boolean(delivered?.handled && (delivered.status === "DELIVERED" || delivered.status === "ALREADY_DELIVERED"));
+          } catch {}
         }
         await sendVerifiedProductClaimToCustomer(env, userId, approved.row, approved.receiptCode, {
           proofFileId: fileId,
           proofType: fileType,
-          actor: "auto:proof-" + method.toLowerCase()
+          actor: "auto:proof-" + method.toLowerCase(),
+          autoDelivered
         });
         return;
       } catch (autoErr) {
@@ -3945,12 +3973,12 @@ async function deliverDigitalProductAfterPayment(env, orderId) {
   const order = await findOrderTransactional(env, String(orderId || ""));
   if (!order) return { handled: false, reason: "ORDER_NOT_FOUND" };
   const sku = String(order.sku || "").toUpperCase();
-  const category = sku === "MUSE-STARTER" ? "muse_starter"
-    : sku === "MUSE-BISNIS" ? "muse_bisnis" : null;
+  const category = digitalCategoryForSku(sku);
 
   if (category) {
     const stub = digitalStockCoordinator(env, category);
     const claim = await stub.claimDigitalStock(category, String(order.order_id));
+    await invalidateStoreUiCaches(env);
     if (claim.status === "WAITING_STOCK") {
       const buyerText = "Pembayaran pesanan " + order.order_id +
         " sudah dikonfirmasi. Stok akun sedang disiapkan dan pesanan masuk antrean prioritas. " +
@@ -3975,16 +4003,16 @@ async function deliverDigitalProductAfterPayment(env, orderId) {
     }
 
     if (creds.linkInbox) {
-      const akunMuseLabel = String(creds.akunMuse || creds.note || "Muse").replace(/[\r\n]+/g, " ").trim();
+      const jenisAkun = String(creds.akunMuse || creds.note || order.product_name || "Akun Muse 1B").replace(/[\r\n]+/g, " ").trim();
       const txtContent = [
-        "akun muse,email,link inbox",
-        `${akunMuseLabel},${creds.email},${creds.linkInbox}`
+        "jenis akun,email,link inbox",
+        `${jenisAkun},${creds.email},${creds.linkInbox}`
       ].join("\n") + "\n";
       const caption = [
-        "✅ PRODUK DIGITAL SEITON.ID",
+        "✅ PEMBAYARAN LUNAS — AKUN MUSE SEITON.ID",
         "Order: " + order.order_id,
-        "Paket: " + (category === "muse_starter" ? "Muse Starter" : "Muse Bisnis"),
-        "Detail akun terlampir dalam file .txt (akun muse,email,link inbox)."
+        "Produk: " + String(order.product_name || (category === "muse_starter" ? "Akun Muse 1B" : "Paket Muse Bisnis")),
+        "Detail akun terlampir dalam file .txt di atas (jenis akun,email,link inbox). Langsung gunakan akun Anda tanpa perlu chat admin."
       ].join("\n");
       await sendTelegramDocument(
         env,
@@ -4704,8 +4732,12 @@ async function handleMutationIngest(request, env) {
       try {
         const row = orderToSheetRow(approved);
         await sendPickupReceipt(env, String(approved.customer_id), row, String(approved.order_id), String(approved.receipt_code));
-        await sendVerifiedProductClaimToCustomer(env, String(approved.customer_id), row, String(approved.receipt_code), { actor });
-        try { await deliverDigitalProductAfterPayment(env, String(approved.order_id)); } catch {}
+        let autoDelivered = false;
+        try {
+          const delivered = await deliverDigitalProductAfterPayment(env, String(approved.order_id));
+          autoDelivered = Boolean(delivered?.handled && (delivered.status === "DELIVERED" || delivered.status === "ALREADY_DELIVERED"));
+        } catch {}
+        await sendVerifiedProductClaimToCustomer(env, String(approved.customer_id), row, String(approved.receipt_code), { actor, autoDelivered });
         receiptSent = true;
       } catch (error) {
         console.error(JSON.stringify({ level: "error", event: "mutation_receipt_delivery", order_id: approved.order_id, message: String(error?.message || error).slice(0, 200) }));
@@ -4896,7 +4928,7 @@ function verifyMuseSyncAuth(request, env) {
 async function listMuseCatalogSnapshot(db) {
   if (!db) return [];
   const res = await db.prepare(
-    "SELECT sku, name, price, stock, active, updated_at FROM catalog_products WHERE UPPER(sku) IN ('MUSE-STARTER','MUSE-BISNIS') ORDER BY sku"
+    "SELECT sku, name, price, stock, active, updated_at FROM catalog_products WHERE UPPER(sku) IN ('MUSE-1','MUSE-STARTER','MUSE-BISNIS') ORDER BY sku"
   ).all();
   return (res.results || []).map(row => ({
     sku: String(row.sku || ""),
