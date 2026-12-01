@@ -3,10 +3,22 @@ const PRODUCT_SKU = {
   muse_starter: "MUSE-STARTER",
   muse_bisnis: "MUSE-BISNIS"
 };
+export const CATEGORY_SKUS = Object.freeze({
+  muse_starter: Object.freeze(["MUSE-1", "MUSE-STARTER"]),
+  muse_bisnis: Object.freeze(["MUSE-BISNIS"])
+});
 const PRODUCT_LABEL = {
-  muse_starter: "Akun Muse Starter",
+  muse_starter: "Akun Muse 1B",
   muse_bisnis: "Paket Muse Bisnis (Full Setup)"
 };
+
+export function digitalCategoryForSku(skuValue) {
+  const sku = clean(skuValue, 40).toUpperCase();
+  for (const [category, skus] of Object.entries(CATEGORY_SKUS)) {
+    if (skus.includes(sku)) return category;
+  }
+  return null;
+}
 
 function clean(value, max = 300) {
   return String(value ?? "").trim().slice(0, max);
@@ -28,7 +40,7 @@ export function parseDigitalStockLines(input, categoryValue) {
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
     // Lewati header CSV jika ada
-    if (index === 0 && /^akun\s*muse\s*,\s*email\s*,\s*link\s*inbox$/i.test(line)) continue;
+    if (index === 0 && /^(?:akun\s*muse|jenis\s*akun)\s*,\s*email\s*,\s*link\s*inbox$/i.test(line)) continue;
 
     // Format baru Muse CSV: akun muse,email,link inbox (aman meski akunMuse mengandung '|')
     const commaParts = line.split(",");
@@ -117,31 +129,23 @@ async function decryptPayload(env, ciphertext, nonceValue) {
 function nowIso() { return new Date().toISOString(); }
 
 async function syncStockCount(db, category) {
-  const sku = PRODUCT_SKU[category];
+  const skus = CATEGORY_SKUS[category] || [PRODUCT_SKU[category]].filter(Boolean);
+  if (!skus.length) return;
   const now = nowIso();
-  await db.prepare(`
-    UPDATE catalog_products
-    SET stock = MAX(0,
-      (SELECT COUNT(*) FROM digital_stock_accounts
-       WHERE category=? AND status='AVAILABLE')
-      -
-      (SELECT COUNT(*) FROM orders
-       WHERE sku=? AND stock_reserved=1
-         AND status NOT IN ('DIBAYAR','DIPROSES','DIKIRIM','SELESAI','PAID','COMPLETED',
-                            'DIBATALKAN','CANCELLED','CANCELED'))
-    ),
-    active = CASE WHEN (
-      (SELECT COUNT(*) FROM digital_stock_accounts
-       WHERE category=? AND status='AVAILABLE')
-      -
-      (SELECT COUNT(*) FROM orders
-       WHERE sku=? AND stock_reserved=1
-         AND status NOT IN ('DIBAYAR','DIPROSES','DIKIRIM','SELESAI','PAID','COMPLETED',
-                            'DIBATALKAN','CANCELLED','CANCELED'))
-    ) > 0 THEN 1 ELSE 0 END,
-    updated_at=?
-    WHERE sku=?
-  `).bind(category, sku, category, sku, now, sku).run();
+  const placeholders = skus.map(() => "?").join(",");
+  const availRow = await db.prepare(
+    "SELECT COUNT(*) AS cnt FROM digital_stock_accounts WHERE category=? AND status='AVAILABLE'"
+  ).bind(category).first();
+  const reservedRow = await db.prepare(
+    "SELECT COALESCE(SUM(quantity), 0) AS cnt FROM orders " +
+    `WHERE UPPER(sku) IN (${placeholders}) AND stock_reserved=1 ` +
+    "AND status NOT IN ('DIBAYAR','DIPROSES','DIKIRIM','SELESAI','PAID','COMPLETED','DIBATALKAN','CANCELLED','CANCELED')"
+  ).bind(...skus).first();
+  const effectiveStock = Math.max(0, Number(availRow?.cnt || 0) - Number(reservedRow?.cnt || 0));
+  const activeFlag = effectiveStock > 0 ? 1 : 0;
+  await db.prepare(
+    `UPDATE catalog_products SET stock=?, active=?, updated_at=? WHERE UPPER(sku) IN (${placeholders})`
+  ).bind(effectiveStock, activeFlag, now, ...skus).run();
 }
 
 export async function addDigitalStockD1(env, categoryValue, input, actor) {
@@ -287,7 +291,8 @@ export async function claimDigitalStockD1(env, categoryValue, orderId) {
   const order = await env.DB.prepare(
     "SELECT order_id,sku,customer_id,channel,status,payment_confirmation_status FROM orders WHERE order_id=?"
   ).bind(id).first();
-  if (!order || String(order.sku || "").toUpperCase() !== PRODUCT_SKU[category]) throw new Error("DIGITAL_ORDER_NOT_FOUND");
+  const allowedSkus = CATEGORY_SKUS[category] || [PRODUCT_SKU[category]];
+  if (!order || !allowedSkus.includes(String(order.sku || "").toUpperCase())) throw new Error("DIGITAL_ORDER_NOT_FOUND");
   if (!["DIBAYAR","DIPROSES","DIKIRIM","SELESAI","PAID","COMPLETED"].includes(String(order.status || "").toUpperCase())) {
     throw new Error("DIGITAL_ORDER_NOT_PAID");
   }
