@@ -73,13 +73,13 @@ test("formats custom mailboxes and rejects invalid mailbox slugs", () => {
 });
 
 
-test("supports configured mailbox lifetime options through 30 days", () => {
+test("supports configured mailbox lifetime options including unlimited (0) through 30 days", () => {
   assert.deepEqual(MAILBOX_TTL_OPTIONS_SECONDS, [
-    600, 3600, 21600, 43200, 86400, 259200, 604800, 1209600, 2592000
+    0, 600, 3600, 21600, 43200, 86400, 259200, 604800, 1209600, 2592000
   ]);
   for (const ttl of MAILBOX_TTL_OPTIONS_SECONDS) assert.equal(isAllowedMailboxTtl(ttl), true);
   assert.equal(isAllowedMailboxTtl("2592000"), true);
-  for (const ttl of [0, 300, 900, 2592001, -600, "30 days", null]) {
+  for (const ttl of [-1, 300, 900, 2592001, -600, "30 days", null]) {
     assert.equal(isAllowedMailboxTtl(ttl), false);
   }
 });

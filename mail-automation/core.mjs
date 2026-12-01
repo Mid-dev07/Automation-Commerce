@@ -22,13 +22,16 @@ const PUBLIC_CREATE_WINDOW_MS = 60 * 60 * 1000;
 const PUBLIC_LOGIN_MAX_ATTEMPTS = 5;
 const PUBLIC_LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAILBOX_TTL_OPTIONS_SECONDS = Object.freeze([
-  600, 3600, 21600, 43200, 86400, 259200, 604800, 1209600, 2592000
+  0, 600, 3600, 21600, 43200, 86400, 259200, 604800, 1209600, 2592000
 ]);
+const UNLIMITED_EXPIRES_AT_MS = 4102444800000; // 2100-01-01T00:00:00Z
 const ALLOWED_TTLS = new Set(MAILBOX_TTL_OPTIONS_SECONDS);
 const DEFAULT_MAILBOX_TTL_SECONDS = 600;
 const EXPIRED_MAILBOX_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 function isAllowedMailboxTtl(value) {
+  if (value === null || value === undefined || typeof value === "boolean") return false;
+  if (typeof value === "string" && value.trim() === "") return false;
   const ttlSeconds = Number(value);
   return Number.isSafeInteger(ttlSeconds) && ALLOWED_TTLS.has(ttlSeconds);
 }
@@ -350,8 +353,8 @@ async function verifyOwnerTotp(env, owner, code) {
 
 
 const MACHINE_API_RATE_WINDOW_MS = 60 * 1000;
-const MACHINE_API_RATE_LIMIT = 120;
-const MACHINE_ALIAS_HOURLY_LIMIT = 20;
+const MACHINE_API_RATE_LIMIT = 600;
+const MACHINE_ALIAS_HOURLY_LIMIT = 500;
 
 export {
   PANEL_ORIGIN,
@@ -377,6 +380,7 @@ export {
   PUBLIC_LOGIN_WINDOW_MS,
   MAILBOX_TTL_OPTIONS_SECONDS,
   DEFAULT_MAILBOX_TTL_SECONDS,
+  UNLIMITED_EXPIRES_AT_MS,
   EXPIRED_MAILBOX_RETENTION_MS,
   MACHINE_API_RATE_WINDOW_MS,
   MACHINE_API_RATE_LIMIT,

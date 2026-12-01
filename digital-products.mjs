@@ -24,13 +24,44 @@ export function parseDigitalStockLines(input, categoryValue) {
   const lines = raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   if (!lines.length || lines.length > 100) throw new Error("DIGITAL_STOCK_BATCH_INVALID");
   const seen = new Set();
-  return lines.map((line, index) => {
+  const parsed = [];
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    // Lewati header CSV jika ada
+    if (index === 0 && /^akun\s*muse\s*,\s*email\s*,\s*link\s*inbox$/i.test(line)) continue;
+
+    // Format baru Muse CSV: akun muse,email,link inbox (aman meski akunMuse mengandung '|')
+    const commaParts = line.split(",");
+    if (
+      commaParts.length >= 3 &&
+      /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[a-z0-9.-]+\.biz\.id|seiton\.my\.id)$/i.test(clean(commaParts[commaParts.length - 2], 254)) &&
+      /^https:\/\/\S+/i.test(clean(commaParts[commaParts.length - 1], 500))
+    ) {
+      const linkInbox = clean(commaParts[commaParts.length - 1], 500);
+      const email = clean(commaParts[commaParts.length - 2], 254).toLowerCase();
+      const akunMuse = clean(commaParts.slice(0, -2).join(","), 300);
+      if (seen.has(email)) throw new Error("DIGITAL_STOCK_DUPLICATE_IN_BATCH");
+      seen.add(email);
+      parsed.push({ category, email, password: "", note: akunMuse, akunMuse, linkInbox });
+      continue;
+    }
+
     const parts = line.split("|");
     if (parts.length < 3) throw new Error("DIGITAL_STOCK_LINE_" + (index + 1) + "_INVALID");
+    const maybeEmail = clean(parts[1], 254).toLowerCase();
+    const maybeLink = clean(parts.slice(2).join("|"), 500);
+    if (!parts[0].includes("@") && /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[a-z0-9.-]+\.biz\.id|seiton\.my\.id)$/i.test(maybeEmail) && /^https:\/\/\S+/i.test(maybeLink)) {
+      const akunMuse = clean(parts[0], 300);
+      if (seen.has(maybeEmail)) throw new Error("DIGITAL_STOCK_DUPLICATE_IN_BATCH");
+      seen.add(maybeEmail);
+      parsed.push({ category, email: maybeEmail, password: "", note: akunMuse, akunMuse, linkInbox: maybeLink });
+      continue;
+    }
+
     const email = clean(parts[0], 254).toLowerCase();
     const password = String(parts[1] ?? "").trim();
     const note = clean(parts.slice(2).join("|"), 300);
-    if (!/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.biz\.id$/i.test(email)) {
+    if (!/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[a-z0-9.-]+\.biz\.id|seiton\.my\.id)$/i.test(email)) {
       throw new Error("DIGITAL_STOCK_EMAIL_INVALID_" + (index + 1));
     }
     if (password.length < 8 || password.length > 256 || /[\r\n]/.test(password)) {
@@ -39,8 +70,10 @@ export function parseDigitalStockLines(input, categoryValue) {
     if (note.length > 300) throw new Error("DIGITAL_STOCK_NOTE_INVALID_" + (index + 1));
     if (seen.has(email)) throw new Error("DIGITAL_STOCK_DUPLICATE_IN_BATCH");
     seen.add(email);
-    return { category, email, password, note };
-  });
+    parsed.push({ category, email, password, note, akunMuse: "", linkInbox: "" });
+  }
+  if (!parsed.length) throw new Error("DIGITAL_STOCK_BATCH_INVALID");
+  return parsed;
 }
 
 function bytesToBase64(bytes) {
@@ -112,15 +145,22 @@ async function syncStockCount(db, category) {
 }
 
 export async function addDigitalStockD1(env, categoryValue, input, actor) {
-  if (String(env.OTP_EMAIL_ROUTING_READY || "false").toLowerCase() !== "true") {
-    throw new Error("OTP_EMAIL_ROUTING_NOT_READY");
-  }
   const category = normalizeDigitalCategory(categoryValue);
   const rows = parseDigitalStockLines(input, category);
+  const allHaveDirectInbox = rows.every(r => Boolean(r.linkInbox));
+  if (!allHaveDirectInbox && String(env.OTP_EMAIL_ROUTING_READY || "false").toLowerCase() !== "true") {
+    throw new Error("OTP_EMAIL_ROUTING_NOT_READY");
+  }
   const inserts = [];
   for (const row of rows) {
     const emailHash = await sha256Hex(row.email);
-    const encrypted = await encryptPayload(env, { email: row.email, password: row.password, note: row.note });
+    const encrypted = await encryptPayload(env, {
+      email: row.email,
+      password: row.password,
+      note: row.note,
+      akunMuse: row.akunMuse || "",
+      linkInbox: row.linkInbox || ""
+    });
     inserts.push(env.DB.prepare(`
       INSERT OR IGNORE INTO digital_stock_accounts
       (stock_id,category,email_hash,email_domain,encrypted_payload,payload_nonce,status,created_at)
@@ -189,7 +229,7 @@ export async function listDigitalStockD1(db) {
 export async function deleteDigitalStockD1(env, categoryValue, emailValue, actor) {
   const category = normalizeDigitalCategory(categoryValue);
   const email = clean(emailValue, 254).toLowerCase();
-  if (!/^[a-z0-9.!#$%&'*+/=?^`{|}~-]+@[a-z0-9.-]+\.biz\.id$/i.test(email)) {
+  if (!/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[a-z0-9.-]+\.biz\.id|seiton\.my\.id)$/i.test(email)) {
     throw new Error("DIGITAL_STOCK_EMAIL_INVALID");
   }
   const emailHash = await sha256Hex(email);

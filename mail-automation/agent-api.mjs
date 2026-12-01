@@ -1,5 +1,5 @@
 import {
-  MAX_BODY_CHARS, DEFAULT_MAILBOX_TTL_SECONDS,
+  MAX_BODY_CHARS, DEFAULT_MAILBOX_TTL_SECONDS, UNLIMITED_EXPIRES_AT_MS,
   MACHINE_API_RATE_WINDOW_MS, MACHINE_API_RATE_LIMIT, MACHINE_ALIAS_HOURLY_LIMIT,
   isAllowedMailboxTtl, isMailboxActive, responseJson, clean, randomHex,
   mailboxAddress, sha256Hex, constantTimeEqual, decryptMessagePayload, readJson
@@ -114,7 +114,7 @@ async function handleMachineAliasCreate(request, env, tokenHash) {
   const label = clean(body.label || "VM Muse", 80);
   const slug = randomHex(32);
   const id = crypto.randomUUID();
-  const expiresAt = now + ttlSeconds * 1000;
+  const expiresAt = ttlSeconds === 0 ? UNLIMITED_EXPIRES_AT_MS : now + ttlSeconds * 1000;
   await env.MAIL_DB.batch([
     env.MAIL_DB.prepare(
       "INSERT INTO mail_aliases(id,slug,label,status,created_at,expires_at,received_count) VALUES(?,?,?,'ACTIVE',?,?,0)"

@@ -4,7 +4,7 @@ const TOKEN_PATTERN = /^[A-Za-z0-9_-]{40,160}$/;
 const UUID_PATTERN = /^[0-9a-f-]{36}$/i;
 const CLIENT_REF_PATTERN = /^[A-Za-z0-9._:-]{1,100}$/;
 const MAILBOX_TTL_OPTIONS_SECONDS = new Set([
-  600, 3600, 21600, 43200, 86400, 259200, 604800, 1209600, 2592000
+  0, 600, 3600, 21600, 43200, 86400, 259200, 604800, 1209600, 2592000
 ]);
 
 export class SeitonMailApiError extends Error {
