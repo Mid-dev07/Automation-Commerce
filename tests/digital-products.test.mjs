@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import {
   digitalCategoryForSku,
+  formatMuseAccountTxt,
   normalizeDigitalCategory,
   parseDigitalStockLines,
   parseMuseBusinessSetupInput,
@@ -70,11 +71,24 @@ test("OTP portal URL must match the production private portal origin", async () 
   );
 });
 
-test("Muse CSV (@seiton.my.id + direct linkInbox) syncs MUSE-1 & MUSE-STARTER stock, claims paid MUSE-1 order, and supports delete", async () => {
+test("Muse CSV (@seiton.my.id + direct linkInbox) syncs MUSE-1 only (not 31B), claims paid MUSE-1 order, formats readable .txt, and supports delete", async () => {
   assert.equal(digitalCategoryForSku("MUSE-1"), "muse_starter");
-  assert.equal(digitalCategoryForSku("MUSE-STARTER"), "muse_starter");
+  assert.equal(digitalCategoryForSku("MUSE-STARTER"), null, "MUSE-STARTER (31B) must route directly to Admin, not 1B auto-stock");
   assert.equal(digitalCategoryForSku("MUSE-BISNIS"), "muse_bisnis");
   assert.equal(digitalCategoryForSku("G-001"), null);
+
+  const formattedTxt = formatMuseAccountTxt({
+    orderId: "SEI-20261201-ABC123",
+    jenisAkun: "Akun Muse 1B",
+    email: "a1b2c3d4@seiton.my.id",
+    linkInbox: "https://mail.seiton.biz.id/inbox/a1b2c3d4"
+  });
+  assert.match(formattedTxt, /DETAIL AKUN MUSE/);
+  assert.match(formattedTxt, /Order ID\s*:\s*SEI-20261201-ABC123/);
+  assert.match(formattedTxt, /Jenis Akun\s*:\s*Akun Muse 1B/);
+  assert.match(formattedTxt, /Email\s*:\s*a1b2c3d4@seiton\.my\.id/);
+  assert.match(formattedTxt, /Link Inbox\s*:\s*https:\/\/mail\.seiton\.biz\.id\/inbox\/a1b2c3d4/);
+  assert.doesNotMatch(formattedTxt, /jenis akun,email,link inbox/i);
 
   const parsed = parseDigitalStockLines(
     "jenis akun,email,link inbox\nMuse 1B,a1b2c3d4@seiton.my.id,https://mail.seiton.biz.id/inbox/a1b2c3d4",
@@ -138,8 +152,7 @@ test("Muse CSV (@seiton.my.id + direct linkInbox) syncs MUSE-1 & MUSE-STARTER st
   const starterAfterAdd = sqlite.prepare("SELECT stock, active FROM catalog_products WHERE sku='MUSE-STARTER'").get();
   assert.equal(Number(muse1AfterAdd.stock), 2);
   assert.equal(Number(muse1AfterAdd.active), 1);
-  assert.equal(Number(starterAfterAdd.stock), 2);
-  assert.equal(Number(starterAfterAdd.active), 1);
+  assert.equal(Number(starterAfterAdd.stock), 0, "MUSE-STARTER (31B) stock must remain untouched by 1B sync");
 
   // Paid MUSE-1 order claims 1 account from muse_starter pool and auto-decrements MUSE-1 stock to 1
   sqlite.exec(

@@ -150,6 +150,36 @@ export async function saveIntlPaymentConfig(env, patch = {}) {
   return merged;
 }
 
+export function isDirectAdminOrderProduct(product = {}) {
+  const sku = String(product?.sku || "").trim().toUpperCase();
+  const name = String(product?.name || "").trim();
+  return sku === "MUSE-STARTER" || /\b31b\b/i.test(name);
+}
+
+export function buildAdminDirectOrderUrl(env = {}, config = {}, product = {}, lang = "id") {
+  const isEn = normalizeLang(lang) === "en";
+  const prodName = String(product?.name || product?.sku || "Akun Muse 31B");
+  const sku = String(product?.sku || "-");
+  const priceText = formatRp(product?.price || 0);
+  const orderMessage = isEn
+    ? `Hello Admin, I would like to order:\n• Product: ${prodName} (${sku})\n• Price: ${priceText}\nPlease let me know availability and how to proceed.`
+    : `Halo Admin, saya ingin memesan produk:\n• Produk: ${prodName} (${sku})\n• Harga: ${priceText}\nMohon info ketersediaan & langkah pemesanannya.`;
+
+  const rawUsername = String(config?.admin_telegram_username || env?.ADMIN_TELEGRAM_USERNAME || "")
+    .trim()
+    .replace(/^@+/, "");
+  if (rawUsername && /^[A-Za-z0-9_]{4,32}$/.test(rawUsername)) {
+    return `https://t.me/${rawUsername}?text=${encodeURIComponent(orderMessage)}`;
+  }
+
+  const supportUrl = String(env?.SUPPORT_URL || "https://seiton.biz.id/kontak/").trim();
+  const tgMatch = supportUrl.match(/^https:\/\/t\.me\/([A-Za-z0-9_]{4,32})\/?$/i);
+  if (tgMatch) {
+    return `https://t.me/${tgMatch[1]}?text=${encodeURIComponent(orderMessage)}`;
+  }
+  return /^https:\/\//i.test(supportUrl) ? supportUrl : "https://seiton.biz.id/kontak/";
+}
+
 export function buildAdminClaimUrl(env = {}, config = {}, orderInfo = {}, lang = "id") {
   const isEn = normalizeLang(lang) === "en";
   const orderId = String(orderInfo.orderId || "-");
