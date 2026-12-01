@@ -218,11 +218,11 @@ async function answerTelegramCallback(env, callbackId, message = "", showAlert =
   }
 }
 
-async function sendTelegramDocument(env, chatId, csv, filename, caption = "") {
+async function sendTelegramDocument(env, chatId, csv, filename, caption = "", mimeType = "text/csv;charset=utf-8") {
   const form = new FormData();
   form.set("chat_id", String(chatId));
   if (caption) form.set("caption", caption);
-  form.set("document", new Blob([csv], { type: "text/csv;charset=utf-8" }), filename);
+  form.set("document", new Blob([csv], { type: mimeType }), filename);
   const response = await fetch(TELEGRAM_API + "/bot" + env.TELEGRAM_TOKEN + "/sendDocument", { method: "POST", body: form });
   if (!response.ok) throw new Error("Telegram sendDocument gagal (" + response.status + "): " + (await response.text()).slice(0, 300));
 }

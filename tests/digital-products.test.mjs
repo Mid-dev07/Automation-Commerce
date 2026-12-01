@@ -1,10 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import {
   normalizeDigitalCategory,
   parseDigitalStockLines,
   parseMuseBusinessSetupInput,
   addDigitalStockD1,
+  deleteDigitalStockD1,
   createOtpPortalAccess
 } from "../digital-products.mjs";
 
@@ -63,4 +66,69 @@ test("OTP portal URL must match the production private portal origin", async () 
     createOtpPortalAccess(env, "test@seiton.biz.id", "INV-1", "123"),
     /OTP_PORTAL_URL_INVALID/
   );
+});
+
+test("Muse CSV (@seiton.my.id + direct linkInbox) syncs catalog_products stock & active state and supports delete", async () => {
+  const parsed = parseDigitalStockLines(
+    "akun muse,email,link inbox\nMuse Alpha,a1b2c3d4@seiton.my.id,https://mail.seiton.biz.id/inbox/a1b2c3d4",
+    "muse_starter"
+  );
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].akunMuse, "Muse Alpha");
+  assert.equal(parsed[0].email, "a1b2c3d4@seiton.my.id");
+  assert.equal(parsed[0].linkInbox, "https://mail.seiton.biz.id/inbox/a1b2c3d4");
+
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(readFileSync(new URL("../migrations/0001_transaction_core.sql", import.meta.url), "utf8"));
+  sqlite.exec(readFileSync(new URL("../migrations/0010_digital_products.sql", import.meta.url), "utf8"));
+
+  const runStmt = (sql, params) => {
+    const stmt = sqlite.prepare(sql);
+    if (/^\s*SELECT/i.test(sql)) return { success: true, results: stmt.all(...params), meta: { changes: 0 } };
+    const info = stmt.run(...params);
+    return { success: true, results: [], meta: { changes: Number(info.changes || 0) } };
+  };
+  const makePrepared = (sql, params = []) => ({
+    sql,
+    params,
+    bind(...next) { return makePrepared(sql, next); },
+    async first(col) {
+      const row = sqlite.prepare(sql).get(...params);
+      if (!row) return null;
+      return col ? row[col] : row;
+    },
+    async all() { return { success: true, results: sqlite.prepare(sql).all(...params) }; },
+    async run() { return runStmt(sql, params); }
+  });
+  const db = {
+    prepare: (sql) => makePrepared(sql, []),
+    async batch(stmts) { return stmts.map((s) => runStmt(s.sql, s.params)); }
+  };
+
+  const keyB64 = Buffer.alloc(32, 7).toString("base64");
+  const env = {
+    DB: db,
+    OTP_EMAIL_ROUTING_READY: "false",
+    MUSE_STOCK_ENCRYPTION_KEY: keyB64
+  };
+
+  const added = await addDigitalStockD1(
+    env,
+    "muse_starter",
+    "Muse Alpha,a1b2c3d4@seiton.my.id,https://mail.seiton.biz.id/inbox/a1b2c3d4",
+    "system:muse-sync"
+  );
+  assert.equal(added.added, 1);
+  assert.equal(added.available, 1);
+
+  const prodAfterAdd = sqlite.prepare("SELECT stock, active FROM catalog_products WHERE sku='MUSE-STARTER'").get();
+  assert.equal(Number(prodAfterAdd.stock), 1);
+  assert.equal(Number(prodAfterAdd.active), 1);
+
+  const removed = await deleteDigitalStockD1(env, "muse_starter", "a1b2c3d4@seiton.my.id", "system:muse-sync");
+  assert.equal(removed.removed, true);
+
+  const prodAfterDel = sqlite.prepare("SELECT stock, active FROM catalog_products WHERE sku='MUSE-STARTER'").get();
+  assert.equal(Number(prodAfterDel.stock), 0);
+  assert.equal(Number(prodAfterDel.active), 0);
 });

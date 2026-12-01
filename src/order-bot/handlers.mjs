@@ -501,6 +501,61 @@ async function handleTelegram(request, env, ctx) {
       await sendTelegram(env, chatId, lines.join("\n"));
       return;
     }
+    if (text.startsWith("/run_muse")) {
+      if (!isAdmin(customerId, env)) return sendTelegram(env, chatId, "⛔ Perintah ini khusus admin.");
+      if (!env.MUSE_KV) return sendTelegram(env, chatId, "⚠️ MUSE_KV belum terpasang.");
+      const parts = text.trim().split(/\s+/);
+      const count = parts[1] && /^\d+$/.test(parts[1]) ? Number(parts[1]) : 0;
+      const kodeReff = parts[2] ? clean(parts[2], 32) : "";
+      const cmd = {
+        id: "cmd_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+        action: "start",
+        count,
+        kode_reff: kodeReff,
+        requested_by: String(customerId),
+        at: new Date().toISOString()
+      };
+      await env.MUSE_KV.put("muse:remote:cmd", JSON.stringify(cmd), { expirationTtl: 86400 });
+      await sendTelegram(env, chatId, `🚀 Perintah START Muse dikirim ke runner PC.\nTarget: ${count === 0 ? "Loop terus (∞)" : count + " akun"}${kodeReff ? "\nKode redeem: " + kodeReff : ""}\nPastikan runner [19] aktif di PC.`);
+      return;
+    }
+    if (text === "/stop_muse") {
+      if (!isAdmin(customerId, env)) return sendTelegram(env, chatId, "⛔ Perintah ini khusus admin.");
+      if (!env.MUSE_KV) return sendTelegram(env, chatId, "⚠️ MUSE_KV belum terpasang.");
+      const cmd = { id: "cmd_" + Date.now(), action: "stop", requested_by: String(customerId), at: new Date().toISOString() };
+      await env.MUSE_KV.put("muse:remote:cmd", JSON.stringify(cmd), { expirationTtl: 86400 });
+      await sendTelegram(env, chatId, "🛑 Perintah STOP Muse dikirim ke runner PC.");
+      return;
+    }
+    if (text === "/lanjut_muse") {
+      if (!isAdmin(customerId, env)) return sendTelegram(env, chatId, "⛔ Perintah ini khusus admin.");
+      if (!env.MUSE_KV) return sendTelegram(env, chatId, "⚠️ MUSE_KV belum terpasang.");
+      const cmd = { id: "cmd_" + Date.now(), action: "resume_captcha", requested_by: String(customerId), at: new Date().toISOString() };
+      await env.MUSE_KV.put("muse:remote:cmd", JSON.stringify(cmd), { expirationTtl: 86400 });
+      await sendTelegram(env, chatId, "▶️ Perintah LANJUT setelah CAPTCHA dikirim ke runner PC.");
+      return;
+    }
+    if (text === "/status_muse") {
+      if (!isAdmin(customerId, env)) return sendTelegram(env, chatId, "⛔ Perintah ini khusus admin.");
+      let st = null;
+      if (env.MUSE_KV) {
+        try { st = JSON.parse(await env.MUSE_KV.get("muse:remote:status") || "null"); } catch {}
+      }
+      const stock = await listDigitalStockD1(env.DB);
+      const avail = stock?.muse_starter?.available ?? 0;
+      const lines = [
+        "🤖 STATUS RUNNER MUSE",
+        "State: " + (st?.state || "offline / belum lapor"),
+        "Gmail aktif: " + (st?.current_gmail || "-"),
+        "Sukses sesi ini: " + (st?.created ?? 0) + (st?.target ? "/" + st.target : ""),
+        "Event terakhir: " + (st?.last_event || "-"),
+        "Update: " + (st?.updated_at || "-"),
+        "",
+        "📦 Stok D1 muse_starter tersedia: " + avail
+      ];
+      await sendTelegram(env, chatId, lines.join("\n"));
+      return;
+    }
     if (text.startsWith("/addstock")) {
       if (!isAdmin(customerId, env)) return sendTelegram(env, chatId, "⛔ Perintah ini khusus admin.");
       const match = text.match(/^\/addstock(?:@[a-z0-9_]+)?\s+(muse_starter|muse_bisnis)\s*\n([\s\S]+)$/i);
@@ -509,6 +564,7 @@ async function handleTelegram(request, env, ctx) {
         const category = match[1].toLowerCase();
         const stub = digitalStockCoordinator(env, category);
         const added = await stub.addDigitalStock(category, match[2], customerId);
+        await invalidateStoreUiCaches(env);
         const waiting = added.waitingOrderIds || [];
         let delivered = 0;
         for (const orderId of waiting) {
@@ -525,10 +581,11 @@ async function handleTelegram(request, env, ctx) {
     if (text.startsWith("/delstock")) {
       if (!isAdmin(customerId, env)) return sendTelegram(env, chatId, "⛔ Perintah ini khusus admin.");
       const match=text.match(/^\/delstock(?:@[a-z0-9_]+)?\s+(muse_starter|muse_bisnis)\s+(\S+)$/i);
-      if(!match)return sendTelegram(env,chatId,"Format: /delstock muse_starter email@domain.biz.id");
+      if(!match)return sendTelegram(env,chatId,"Format: /delstock muse_starter email@seiton.my.id");
       const category=match[1].toLowerCase();
       const stub=digitalStockCoordinator(env, category);
       const result=await stub.deleteDigitalStock(category,match[2],customerId);
+      if (result.removed) await invalidateStoreUiCaches(env);
       await recordAdminActivity(env,{actorChannel:"telegram",actorId:customerId,action:"DIGITAL_STOCK_REVOKED",resourceType:"digital_stock",resourceId:category,summary:{removed:result.removed,email_domain:String(match[2]).split("@")[1]||""}});
       await sendTelegram(env,chatId,result.removed?"✅ Entri stok tersedia berhasil dicabut.":"⚠️ Entri tidak ditemukan atau sudah diklaim.");
       return;
@@ -540,7 +597,9 @@ async function handleTelegram(request, env, ctx) {
       const item=await getDigitalOrderD1(env,reference);
       if(!item)return sendTelegram(env,chatId,"Order digital tidak ditemukan.");
       const lines=["🔎 DETAIL ORDER DIGITAL","Order: "+item.order_id,"Kategori: "+item.category,"Status: "+item.status,"Order pembayaran: "+item.order_status,"Email: "+(item.credentials?.email||"-")];
+      if(item.credentials?.akunMuse)lines.push("Akun Muse: "+item.credentials.akunMuse);
       if(item.credentials?.password)lines.push("Password: "+item.credentials.password);
+      if(item.credentials?.linkInbox)lines.push("Link Inbox: "+item.credentials.linkInbox);
       lines.push("Dikirim: "+(item.delivered_at||"-"),"Catatan: gunakan informasi ini hanya untuk klaim garansi order terkait.");
       await sendTelegram(env,chatId,lines.join("\n"));
       return;
@@ -3890,9 +3949,6 @@ async function deliverDigitalProductAfterPayment(env, orderId) {
     : sku === "MUSE-BISNIS" ? "muse_bisnis" : null;
 
   if (category) {
-    if (String(env.OTP_EMAIL_ROUTING_READY || "false").toLowerCase() !== "true") {
-      throw new Error("OTP_EMAIL_ROUTING_NOT_READY");
-    }
     const stub = digitalStockCoordinator(env, category);
     const claim = await stub.claimDigitalStock(category, String(order.order_id));
     if (claim.status === "WAITING_STOCK") {
@@ -3913,30 +3969,64 @@ async function deliverDigitalProductAfterPayment(env, orderId) {
     if (claim.status === "DELIVERED") {
       return { handled: true, status: "ALREADY_DELIVERED" };
     }
-    if (!claim.credentials || !claim.credentials.email || !claim.credentials.password) {
+    const creds = claim.credentials || {};
+    if (!creds.email || (!creds.linkInbox && !creds.password)) {
       throw new Error("DIGITAL_STOCK_CLAIM_INVALID");
     }
-    const portalUrl = await createOtpPortalAccess(
-      env, claim.credentials.email, order.order_id, order.customer_id
-    );
-    const lines = [
-      "✅ PRODUK DIGITAL SEITON.ID",
-      "Order: " + order.order_id,
-      "Paket: " + (category === "muse_starter" ? "Muse Starter" : "Muse Bisnis"),
-      "",
-      "Email: " + claim.credentials.email,
-      "Password: " + claim.credentials.password,
-      "Portal mailbox privat (berlaku 30 hari):",
-      portalUrl,
-      "",
-      "Jangan bagikan kredensial atau tautan portal kepada orang lain."
-    ];
-    if (category === "muse_bisnis") {
-      lines.push("", "Setelah login, kirim detail instalasi dengan format:",
-        "SETUP | Nama Usaha | Token Bot Telegram | Deskripsi Layanan",
-        "Token bot hanya akan diteruskan kepada admin dan disimpan terenkripsi.");
+
+    if (creds.linkInbox) {
+      const akunMuseLabel = String(creds.akunMuse || creds.note || "Muse").replace(/[\r\n]+/g, " ").trim();
+      const txtContent = [
+        "akun muse,email,link inbox",
+        `${akunMuseLabel},${creds.email},${creds.linkInbox}`
+      ].join("\n") + "\n";
+      const caption = [
+        "✅ PRODUK DIGITAL SEITON.ID",
+        "Order: " + order.order_id,
+        "Paket: " + (category === "muse_starter" ? "Muse Starter" : "Muse Bisnis"),
+        "Detail akun terlampir dalam file .txt (akun muse,email,link inbox)."
+      ].join("\n");
+      await sendTelegramDocument(
+        env,
+        String(order.customer_id),
+        txtContent,
+        `akun-muse-${order.order_id}.txt`,
+        caption,
+        "text/plain;charset=utf-8"
+      );
+      if (category === "muse_bisnis") {
+        await sendTelegram(env, String(order.customer_id), [
+          "Setelah login, kirim detail instalasi dengan format:",
+          "SETUP | Nama Usaha | Token Bot Telegram | Deskripsi Layanan",
+          "Token bot hanya akan diteruskan kepada admin dan disimpan terenkripsi."
+        ].join("\n"));
+      }
+    } else {
+      if (String(env.OTP_EMAIL_ROUTING_READY || "false").toLowerCase() !== "true") {
+        throw new Error("OTP_EMAIL_ROUTING_NOT_READY");
+      }
+      const portalUrl = await createOtpPortalAccess(
+        env, creds.email, order.order_id, order.customer_id
+      );
+      const lines = [
+        "✅ PRODUK DIGITAL SEITON.ID",
+        "Order: " + order.order_id,
+        "Paket: " + (category === "muse_starter" ? "Muse Starter" : "Muse Bisnis"),
+        "",
+        "Email: " + creds.email,
+        "Password: " + creds.password,
+        "Portal mailbox privat (berlaku 30 hari):",
+        portalUrl,
+        "",
+        "Jangan bagikan kredensial atau tautan portal kepada orang lain."
+      ];
+      if (category === "muse_bisnis") {
+        lines.push("", "Setelah login, kirim detail instalasi dengan format:",
+          "SETUP | Nama Usaha | Token Bot Telegram | Deskripsi Layanan",
+          "Token bot hanya akan diteruskan kepada admin dan disimpan terenkripsi.");
+      }
+      await sendTelegram(env, String(order.customer_id), lines.join("\n"));
     }
-    await sendTelegram(env, String(order.customer_id), lines.join("\n"));
     await markDigitalDeliveredD1(env.DB, order.order_id);
     await recordAdminActivity(env, {
       actorChannel: "telegram",
@@ -4791,6 +4881,138 @@ async function handleAdminWebhooks(request, env) {
   return json({ ok: false, error: "Aksi webhook tidak dikenal." }, 400);
 }
 
+function verifyMuseSyncAuth(request, env) {
+  const expected = String(env.MUSE_STOCK_SYNC_TOKEN || env.ADMIN_DASHBOARD_TOKEN || "").trim();
+  const auth = String(request.headers.get("Authorization") || "");
+  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  if (!expected || !token || token.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= expected.charCodeAt(i) ^ token.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function listMuseCatalogSnapshot(db) {
+  if (!db) return [];
+  const res = await db.prepare(
+    "SELECT sku, name, price, stock, active, updated_at FROM catalog_products WHERE UPPER(sku) IN ('MUSE-STARTER','MUSE-BISNIS') ORDER BY sku"
+  ).all();
+  return (res.results || []).map(row => ({
+    sku: String(row.sku || ""),
+    name: String(row.name || ""),
+    price: Number(row.price || 0),
+    stock: row.stock == null ? null : Number(row.stock),
+    active: Number(row.active) === 1,
+    updated_at: String(row.updated_at || "")
+  }));
+}
+
+async function handleInternalMuseStock(request, env) {
+  if (!verifyMuseSyncAuth(request, env)) {
+    return json({ ok: false, error: "Unauthorized" }, 401);
+  }
+  if (request.method === "GET") {
+    const [stock, catalog] = await Promise.all([
+      listDigitalStockD1(env.DB),
+      listMuseCatalogSnapshot(env.DB)
+    ]);
+    return json({ ok: true, stock, catalog });
+  }
+  if (request.method === "POST") {
+    let body = {};
+    try { body = await request.json(); } catch { return json({ ok: false, error: "Invalid JSON" }, 400); }
+    const category = String(body.category || "muse_starter").toLowerCase();
+    let inputLines = "";
+    if (Array.isArray(body.accounts)) {
+      inputLines = body.accounts.map(a => {
+        const email = String(a?.email || "").trim();
+        const link = String(a?.link_inbox || a?.linkInbox || "").trim();
+        if (link) {
+          return `${String(a?.akun_muse || a?.akunMuse || a?.note || "Muse").trim()},${email},${link}`;
+        }
+        return `${email}|${String(a?.password || "").trim()}|${String(a?.note || a?.akun_muse || "Muse").trim()}`;
+      }).join("\n");
+    } else if (typeof body.lines === "string") {
+      inputLines = body.lines;
+    } else {
+      return json({ ok: false, error: "accounts or lines required" }, 400);
+    }
+    try {
+      const stub = digitalStockCoordinator(env, category);
+      const added = await stub.addDigitalStock(category, inputLines, "system:muse-sync");
+      await invalidateStoreUiCaches(env);
+      const waiting = added.waitingOrderIds || [];
+      let delivered = 0;
+      for (const orderId of waiting) {
+        const result = await deliverDigitalProductAfterPayment(env, orderId);
+        if (result.status === "DELIVERED") delivered += 1;
+      }
+      const catalog = await listMuseCatalogSnapshot(env.DB);
+      return json({ ok: true, ...added, auto_delivered: delivered, catalog });
+    } catch (error) {
+      return json({ ok: false, error: String(error?.message || "MUSE_STOCK_SYNC_FAILED").slice(0, 200) }, 400);
+    }
+  }
+  if (request.method === "DELETE") {
+    let body = {};
+    try { body = await request.json(); } catch { return json({ ok: false, error: "Invalid JSON" }, 400); }
+    const category = String(body.category || "muse_starter").toLowerCase();
+    const email = String(body.email || "").trim();
+    if (!email) return json({ ok: false, error: "email required" }, 400);
+    try {
+      const stub = digitalStockCoordinator(env, category);
+      const result = await stub.deleteDigitalStock(category, email, "system:muse-sync");
+      if (result.removed) await invalidateStoreUiCaches(env);
+      const catalog = await listMuseCatalogSnapshot(env.DB);
+      return json({ ok: true, ...result, catalog });
+    } catch (error) {
+      return json({ ok: false, error: String(error?.message || "MUSE_STOCK_DELETE_FAILED").slice(0, 200) }, 400);
+    }
+  }
+  return json({ ok: false, error: "Method not allowed" }, 405);
+}
+
+async function handleInternalMuseRunner(request, env) {
+  if (!verifyMuseSyncAuth(request, env)) {
+    return json({ ok: false, error: "Unauthorized" }, 401);
+  }
+  if (!env.MUSE_KV) {
+    return json({ ok: false, error: "MUSE_KV not configured" }, 500);
+  }
+  if (request.method === "GET") {
+    let cmd = null;
+    let status = null;
+    try { cmd = JSON.parse(await env.MUSE_KV.get("muse:remote:cmd") || "null"); } catch {}
+    try { status = JSON.parse(await env.MUSE_KV.get("muse:remote:status") || "null"); } catch {}
+    return json({ ok: true, cmd, status });
+  }
+  if (request.method === "POST") {
+    let body = {};
+    try { body = await request.json(); } catch { return json({ ok: false, error: "Invalid JSON" }, 400); }
+    if (body.ack_cmd_id) {
+      try {
+        const cur = JSON.parse(await env.MUSE_KV.get("muse:remote:cmd") || "null");
+        if (cur && cur.id === body.ack_cmd_id) {
+          await env.MUSE_KV.delete("muse:remote:cmd");
+        }
+      } catch {}
+    }
+    if (body.status && typeof body.status === "object") {
+      const st = { ...body.status, updated_at: new Date().toISOString() };
+      await env.MUSE_KV.put("muse:remote:status", JSON.stringify(st), { expirationTtl: 86400 });
+    }
+    if (body.notify_admin) {
+      const targets = String(env.ADMIN_CHAT_ID || "").split(",").map(v => v.trim()).filter(Boolean);
+      for (const target of targets) {
+        await sendTelegram(env, target, String(body.notify_admin).slice(0, 3500)).catch(() => {});
+      }
+    }
+    return json({ ok: true });
+  }
+  return json({ ok: false, error: "Method not allowed" }, 405);
+}
+
 export {
   pruneAdminLoginAttempts,
   pruneAdminWebSessions,
@@ -4813,5 +5035,7 @@ export {
   handleMutationIngest,
   handleAdminMutations,
   handleAdminWebhooks,
+  handleInternalMuseStock,
+  handleInternalMuseRunner,
   handleTelegram
 };

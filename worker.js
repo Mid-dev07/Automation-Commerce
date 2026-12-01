@@ -24,6 +24,8 @@ import {
   handleMutationIngest,
   handleAdminMutations,
   handleAdminWebhooks,
+  handleInternalMuseStock,
+  handleInternalMuseRunner,
   handleTelegram
 } from "./src/order-bot/handlers.mjs";
 
@@ -102,6 +104,12 @@ export default {
     }
     if ((request.method === "GET" || request.method === "POST") && url.pathname === "/api/admin/webhooks") {
       return handleAdminWebhooks(request, env);
+    }
+    if ((request.method === "GET" || request.method === "POST" || request.method === "DELETE") && url.pathname === "/api/internal/muse-stock") {
+      return handleInternalMuseStock(request, env);
+    }
+    if ((request.method === "GET" || request.method === "POST") && url.pathname === "/api/internal/muse-runner") {
+      return handleInternalMuseRunner(request, env);
     }
     if (request.method === "POST" && url.pathname === "/api/v1/mutations/ingest") {
       return handleMutationIngest(request, env);
