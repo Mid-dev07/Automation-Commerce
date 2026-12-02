@@ -190,17 +190,11 @@ export async function getStoreStats(env, { bypassCache = false, ctx = null } = {
 }
 
 /**
- * Active catalog + sold unit counts in a SINGLE LEFT JOIN D1 query (0 N+1),
- * cached in KV for 60s. Falls back cleanly to legacy catalog rows when D1 is unavailable.
+ * Active catalog + sold unit counts + LIVE realtime stock directly from D1 (0 N+1).
+ * Reads D1 directly (sub-millisecond) instead of eventually-consistent KV so Telegram
+ * never displays stale stock after generator sync, checkout, manual take, or auto-expire.
  */
-export async function getCatalogSnapshot(env, { bypassCache = false, ctx = null, fallbackRowsReader = null } = {}) {
-  if (!bypassCache) {
-    const cached = await kvGetJson(env, "ui:catalog_snapshot");
-    if (cached && Array.isArray(cached.items)) {
-      return { items: cached.items, cacheHit: true };
-    }
-  }
-
+export async function getCatalogSnapshot(env, { ctx = null, fallbackRowsReader = null } = {}) {
   let items = [];
   if (env?.DB) {
     try {
@@ -208,28 +202,48 @@ export async function getCatalogSnapshot(env, { bypassCache = false, ctx = null,
         "SELECT value FROM app_meta WHERE key = 'transaction_store_state' LIMIT 1"
       ).first();
       if (String(readinessRow?.value || "").toUpperCase() === "READY") {
-        const result = await env.DB.prepare(
-          "SELECT p.sku, p.name, p.price, p.stock, p.active, p.photo_url, p.description, " +
-          "COALESCE(s.sold_units, 0) AS sold_units " +
-          "FROM catalog_products p " +
-          "LEFT JOIN (" +
-          "  SELECT UPPER(sku) AS sku_upper, SUM(quantity) AS sold_units " +
-          "  FROM orders WHERE UPPER(status) IN " + PAID_SQL_STATUSES + " GROUP BY UPPER(sku)" +
-          ") s ON UPPER(p.sku) = s.sku_upper " +
-          "WHERE p.active = 1 " +
-          "ORDER BY p.name COLLATE NOCASE"
-        ).all();
+        let vaultTableExists = false;
+        try {
+          const vt = await env.DB.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='account_inventory' LIMIT 1"
+          ).first();
+          vaultTableExists = Boolean(vt?.name);
+        } catch {}
+
+        const sql = vaultTableExists
+          ? "SELECT p.sku, p.name, p.price, " +
+            "  CASE WHEN m.sku_upper IS NOT NULL AND (m.auto_deliver = 1 OR COALESCE(v.total_cnt, 0) > 0) " +
+            "    THEN MAX(0, COALESCE(v.avail_cnt, 0) - COALESCE(r.reserved_qty, 0)) " +
+            "    ELSE p.stock END AS live_stock, " +
+            "  p.active, p.photo_url, p.description, COALESCE(s.sold_units, 0) AS sold_units " +
+            "FROM catalog_products p " +
+            "LEFT JOIN (SELECT UPPER(sku) AS sku_upper, MAX(auto_deliver) AS auto_deliver FROM account_product_mappings WHERE active = 1 GROUP BY UPPER(sku)) m ON UPPER(p.sku) = m.sku_upper " +
+            "LEFT JOIN (SELECT UPPER(sku) AS sku_upper, SUM(CASE WHEN status='AVAILABLE' THEN 1 ELSE 0 END) AS avail_cnt, COUNT(*) AS total_cnt FROM account_inventory GROUP BY UPPER(sku)) v ON UPPER(p.sku) = v.sku_upper " +
+            "LEFT JOIN (SELECT UPPER(sku) AS sku_upper, SUM(quantity) AS reserved_qty FROM orders WHERE stock_reserved = 1 AND UPPER(status) NOT IN ('DIBAYAR','DIPROSES','DIKIRIM','SELESAI','PAID','COMPLETED','DIBATALKAN','CANCELLED','CANCELED') GROUP BY UPPER(sku)) r ON UPPER(p.sku) = r.sku_upper " +
+            "LEFT JOIN (SELECT UPPER(sku) AS sku_upper, SUM(quantity) AS sold_units FROM orders WHERE UPPER(status) IN " + PAID_SQL_STATUSES + " GROUP BY UPPER(sku)) s ON UPPER(p.sku) = s.sku_upper " +
+            "WHERE p.active = 1 " +
+            "ORDER BY p.name COLLATE NOCASE"
+          : "SELECT p.sku, p.name, p.price, p.stock AS live_stock, p.active, p.photo_url, p.description, " +
+            "COALESCE(s.sold_units, 0) AS sold_units " +
+            "FROM catalog_products p " +
+            "LEFT JOIN (" +
+            "  SELECT UPPER(sku) AS sku_upper, SUM(quantity) AS sold_units " +
+            "  FROM orders WHERE UPPER(status) IN " + PAID_SQL_STATUSES + " GROUP BY UPPER(sku)" +
+            ") s ON UPPER(p.sku) = s.sku_upper " +
+            "WHERE p.active = 1 " +
+            "ORDER BY p.name COLLATE NOCASE";
+
+        const result = await env.DB.prepare(sql).all();
         items = (result.results || []).map((row) => ({
           sku: String(row.sku || "").trim(),
           name: String(row.name || row.sku || "").trim(),
           price: Number(row.price || 0),
-          stock: row.stock === null || row.stock === undefined ? null : Number(row.stock),
+          stock: row.live_stock === null || row.live_stock === undefined ? null : Number(row.live_stock),
           active: Boolean(row.active),
           photoUrl: String(row.photo_url || "").trim(),
           description: String(row.description || "").trim(),
           soldUnits: Number(row.sold_units || 0)
         }));
-        runBackground(ctx, kvPutJson(env, "ui:catalog_snapshot", { items }, CATALOG_SNAPSHOT_TTL_SECONDS), "ui_catalog_cache_put");
         return { items, cacheHit: false };
       }
     } catch (error) {
