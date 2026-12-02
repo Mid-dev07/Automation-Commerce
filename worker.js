@@ -10,6 +10,7 @@ import {
   dispatchOperationalAlerts,
   dispatchSheetsMirrorOutbox,
   dispatchPaymentWebhookDeliveries,
+  dispatchExpiredUnpaidOrders,
   handleAdminLogin,
   handleAdminWebSessionRevoke,
   handleAdminPaymentMethods,
@@ -24,6 +25,8 @@ import {
   handleMutationIngest,
   handleAdminMutations,
   handleAdminWebhooks,
+  handleAdminVault,
+  handleAdminVaultExport,
   handleInternalMuseStock,
   handleInternalMuseRunner,
   handleTelegram
@@ -51,6 +54,14 @@ export default {
     }
     const state = await transactionReadiness(env);
     if (!state.ready) return;
+    try {
+      const expired = await dispatchExpiredUnpaidOrders(env);
+      if (expired.expired) {
+        console.log(JSON.stringify({level:"info",event:"unpaid_orders_auto_expired",cron:controller.cron,...expired}));
+      }
+    } catch (error) {
+      console.warn(JSON.stringify({level:"warn",event:"unpaid_orders_auto_expire_failed",message:String(error?.message||error).slice(0,200)}));
+    }
     try {
       const alerts = await dispatchOperationalAlerts(env);
       if (alerts.sent) console.log(JSON.stringify({level:"info",event:"operational_alerts_sent",cron:controller.cron,...alerts}));
@@ -105,7 +116,13 @@ export default {
     if ((request.method === "GET" || request.method === "POST") && url.pathname === "/api/admin/webhooks") {
       return handleAdminWebhooks(request, env);
     }
-    if ((request.method === "GET" || request.method === "POST" || request.method === "DELETE") && url.pathname === "/api/internal/muse-stock") {
+    if ((request.method === "GET" || request.method === "POST") && url.pathname === "/api/admin/vault") {
+      return handleAdminVault(request, env);
+    }
+    if (request.method === "GET" && url.pathname === "/api/admin/vault/export") {
+      return handleAdminVaultExport(request, env);
+    }
+    if ((request.method === "GET" || request.method === "POST" || request.method === "DELETE") && (url.pathname === "/api/internal/muse-stock" || url.pathname === "/api/v1/inventory")) {
       return handleInternalMuseStock(request, env);
     }
     if ((request.method === "GET" || request.method === "POST") && url.pathname === "/api/internal/muse-runner") {

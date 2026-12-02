@@ -29,6 +29,20 @@ import {
   storeMuseBusinessSetupD1,
   getMuseBusinessSetupD1
 } from "../../digital-products.mjs";
+import {
+  isAccountVaultReady,
+  resolveVaultMapping,
+  ingestVaultAccounts,
+  claimVaultAccountForOrder,
+  takeManualVaultAccount,
+  replaceWarrantyVaultAccount,
+  updateVaultAccountStatus,
+  revealVaultCredentials,
+  upsertVaultMapping,
+  syncAllVaultStocksToCatalog,
+  getVaultOverview,
+  expireStaleUnpaidOrders
+} from "./account-vault.mjs";
 import { resolveCatalogMirrorAction } from "../../catalog-mirror.js";
 import {
   processMessagingEvent,
@@ -556,6 +570,80 @@ async function handleTelegram(request, env, ctx) {
         "📦 Stok D1 muse_starter tersedia: " + avail
       ];
       await sendTelegram(env, chatId, lines.join("\n"));
+      return;
+    }
+    if (text.startsWith("/stok_vault")) {
+      if (!isAdmin(customerId, env)) return sendTelegram(env, chatId, "⛔ Perintah ini khusus admin.");
+      try {
+        await syncAllVaultStocksToCatalog(env.DB);
+        const ov = await getVaultOverview(env, { limit: 1 });
+        if (!ov.ready) {
+          await sendTelegram(env, chatId, "⚠️ Tabel Account Vault (migrasi 0016) belum aktif di D1.");
+          return;
+        }
+        const rows = (ov.summary || []).map(s =>
+          `• <b>${escapeHtml(s.label)}</b> (<code>${escapeHtml(s.product_type)}</code> / <code>${escapeHtml(s.sku)}</code>)\n` +
+          `  Tersedia: <b>${s.available}</b> | Reservasi: ${s.reserved} | Live Bot: <b>${s.effective_stock}</b> | Terjual: ${s.sold} | Invalid/Cabut: ${s.invalid + s.revoked}`
+        );
+        await sendTelegram(env, chatId, [
+          "🗄️ <b>VAULT &amp; ARSIP AKUN REALTIME</b>",
+          "━━━━━━━━━━━━━━━━━━━━━━",
+          ...(rows.length ? rows : ["<i>Belum ada mapping produk di Vault.</i>"]),
+          "",
+          "Perintah cepat: <code>/ambil_akun muse_1b NamaPembeli</code>"
+        ].join("\n"), null, { parseMode: "HTML" });
+      } catch (error) {
+        await sendTelegram(env, chatId, "⚠️ Gagal membaca Vault: " + String(error?.message || error).slice(0, 180));
+      }
+      return;
+    }
+    if (text.startsWith("/ambil_akun")) {
+      if (!isAdmin(customerId, env)) return sendTelegram(env, chatId, "⛔ Perintah ini khusus admin.");
+      const args = text.replace(/^\/ambil_akun(?:@[a-z0-9_]+)?/i, "").trim();
+      const m = args.match(/^(\S+)(?:\s+([\s\S]+))?$/);
+      if (!m) {
+        await sendTelegram(env, chatId, "Format: /ambil_akun <jenis_produk> [nama_pembeli / catatan]\nContoh: /ambil_akun muse_1b Budi (Order WA)");
+        return;
+      }
+      try {
+        const productType = m[1];
+        const buyerNote = String(m[2] || "Pembeli Manual").trim().slice(0, 120);
+        const taken = await takeManualVaultAccount(env, {
+          productType,
+          buyerName: buyerNote,
+          saleChannel: "manual_admin",
+          notes: "Diambil via /ambil_akun Telegram",
+          actor: "telegram:" + customerId
+        });
+        await invalidateStoreUiCaches(env);
+        await recordAdminActivity(env, {
+          actorChannel: "telegram",
+          actorId: customerId,
+          action: "VAULT_MANUAL_TAKE",
+          resourceType: "account_archive",
+          resourceId: taken.archive_id,
+          summary: { product_type: taken.product_type, sku: taken.sku, order_ref: taken.order_ref, remaining_available: taken.remaining_available }
+        });
+        const caption = [
+          "✅ AKUN DIAMBIL & DIARSIPKAN (JUAL MANUAL)",
+          "Ref Arsip: " + taken.archive_id + " (" + taken.order_ref + ")",
+          "Produk: " + taken.product_type + " (" + taken.sku + ")",
+          "Pembeli: " + buyerNote,
+          "Sisa stok realtime: " + taken.effective_stock,
+          "",
+          "Teruskan file .txt di atas langsung ke pembeli."
+        ].join("\n");
+        await sendTelegramDocument(
+          env,
+          chatId,
+          taken.txt_content,
+          `akun-${taken.product_type}-${taken.order_ref}.txt`,
+          caption,
+          "text/plain;charset=utf-8"
+        );
+      } catch (error) {
+        await sendTelegram(env, chatId, "⚠️ Gagal mengambil akun: " + String(error?.message || error).slice(0, 180));
+      }
       return;
     }
     if (text.startsWith("/addstock")) {
@@ -3974,6 +4062,115 @@ async function deliverDigitalProductAfterPayment(env, orderId) {
   const order = await findOrderTransactional(env, String(orderId || ""));
   if (!order) return { handled: false, reason: "ORDER_NOT_FOUND" };
   const sku = String(order.sku || "").toUpperCase();
+
+  // Primary path: Multi-product Account Vault (0016) with permanent sold archive
+  if (await isAccountVaultReady(env.DB)) {
+    const mapping = await resolveVaultMapping(env.DB, sku);
+    if (mapping && mapping.active && mapping.auto_deliver) {
+      const existingFulfillment = await env.DB.prepare(
+        "SELECT status FROM digital_fulfillments WHERE order_id = ? LIMIT 1"
+      ).bind(String(order.order_id)).first();
+      if (existingFulfillment?.status === "DELIVERED") {
+        return { handled: true, status: "ALREADY_DELIVERED" };
+      }
+
+      const claim = await claimVaultAccountForOrder(env, {
+        sku,
+        orderId: String(order.order_id),
+        customerId: String(order.customer_id || ""),
+        customerName: String(order.customer_name || ""),
+        salePrice: Number(order.total || 0),
+        actor: "system:auto-deliver"
+      });
+      await invalidateStoreUiCaches(env);
+      const legacyCat = mapping.product_type === "muse_1b" ? "muse_starter" : mapping.product_type;
+      const now = new Date().toISOString();
+
+      if (!claim || claim.status === "WAITING_STOCK") {
+        await env.DB.prepare(
+          "INSERT INTO digital_fulfillments(order_id,category,status,updated_at) VALUES(?,?,'WAITING_STOCK',?) " +
+          "ON CONFLICT(order_id) DO UPDATE SET status='WAITING_STOCK',updated_at=excluded.updated_at"
+        ).bind(String(order.order_id), legacyCat, now).run().catch(() => {});
+        const buyerText = "Pembayaran pesanan " + order.order_id +
+          " sudah dikonfirmasi. Stok akun sedang disiapkan dan pesanan masuk antrean prioritas. " +
+          "Admin akan menindaklanjuti maksimal 15 menit.";
+        await sendTelegram(env, String(order.customer_id), buyerText);
+        const targets = String(env.ADMIN_CHAT_ID || "").split(",").map(v => v.trim()).filter(Boolean);
+        for (const target of targets) {
+          await sendTelegram(env, target,
+            "🚨 STOK VAULT KOSONG\nProduk: " + mapping.product_type + " (" + mapping.sku + ")" +
+            "\nOrder: " + order.order_id + "\nPembeli: " + String(order.customer_name || "-") +
+            "\nSegera tambahkan stok di Web Admin Vault / muke.py lalu jalankan /approve " + order.order_id);
+        }
+        return { handled: true, status: "WAITING_STOCK" };
+      }
+
+      const creds = claim.credentials || {};
+      if (!creds.email || (!creds.linkInbox && !creds.password)) {
+        throw new Error("DIGITAL_STOCK_CLAIM_INVALID");
+      }
+      if (creds.linkInbox) {
+        const jenisAkun = String(creds.akunMuse || creds.note || order.product_name || mapping.label).replace(/[\r\n]+/g, " ").trim();
+        const txtContent = formatMuseAccountTxt({
+          orderId: order.order_id,
+          jenisAkun,
+          email: creds.email,
+          linkInbox: creds.linkInbox
+        });
+        const caption = [
+          "✅ PEMBAYARAN LUNAS — AKUN DIGITAL SEITON.ID",
+          "Order: " + order.order_id,
+          "Produk: " + String(order.product_name || mapping.label),
+          "Detail akun lengkap terlampir pada file .txt di atas. Langsung gunakan akun Anda tanpa perlu chat admin."
+        ].join("\n");
+        await sendTelegramDocument(
+          env,
+          String(order.customer_id),
+          txtContent,
+          `akun-${mapping.product_type}-${order.order_id}.txt`,
+          caption,
+          "text/plain;charset=utf-8"
+        );
+      } else {
+        const lines = [
+          "✅ PEMBAYARAN LUNAS — AKUN DIGITAL SEITON.ID",
+          "Order: " + order.order_id,
+          "Produk: " + String(order.product_name || mapping.label),
+          "",
+          "Email: " + creds.email,
+          "Password: " + creds.password,
+          ...(creds.note ? ["Catatan: " + creds.note] : []),
+          "",
+          "Jangan bagikan kredensial kepada orang lain."
+        ];
+        await sendTelegram(env, String(order.customer_id), lines.join("\n"));
+      }
+      if (mapping.product_type === "muse_bisnis") {
+        await sendTelegram(env, String(order.customer_id), [
+          "Setelah login, kirim detail instalasi dengan format:",
+          "SETUP | Nama Usaha | Token Bot Telegram | Deskripsi Layanan",
+          "Token bot hanya akan diteruskan kepada admin dan disimpan terenkripsi."
+        ].join("\n"));
+      }
+
+      await env.DB.prepare(
+        "INSERT INTO digital_fulfillments(order_id,category,status,stock_id,delivery_attempts,claimed_at,delivered_at,updated_at) " +
+        "VALUES(?,?,'DELIVERED',?,1,?,?,?) " +
+        "ON CONFLICT(order_id) DO UPDATE SET status='DELIVERED',delivery_attempts=digital_fulfillments.delivery_attempts+1,delivered_at=excluded.delivered_at,updated_at=excluded.updated_at"
+      ).bind(String(order.order_id), legacyCat, claim.account_id, now, now, now).run().catch(() => {});
+
+      await recordAdminActivity(env, {
+        actorChannel: "telegram",
+        actorId: "system:digital-fulfillment",
+        action: "DIGITAL_PRODUCT_DELIVERED",
+        resourceType: "digital_order",
+        resourceId: String(order.order_id),
+        summary: { product_type: mapping.product_type, archive_id: claim.archive_id, stock_domain: String(creds.email).split("@")[1] || "" }
+      });
+      return { handled: true, status: "DELIVERED", archive_id: claim.archive_id };
+    }
+  }
+
   const category = digitalCategoryForSku(sku);
 
   if (category) {
@@ -4947,7 +5144,23 @@ async function handleInternalMuseStock(request, env) {
   if (!verifyMuseSyncAuth(request, env)) {
     return json({ ok: false, error: "Unauthorized" }, 401);
   }
+  const vaultReady = await isAccountVaultReady(env.DB);
   if (request.method === "GET") {
+    if (vaultReady) {
+      await syncAllVaultStocksToCatalog(env.DB);
+      const [overview, catalog] = await Promise.all([
+        getVaultOverview(env, { limit: 1 }),
+        listMuseCatalogSnapshot(env.DB)
+      ]);
+      const byType = new Map((overview.summary || []).map(s => [s.product_type, s]));
+      const m1b = byType.get("muse_1b");
+      const mbis = byType.get("muse_bisnis");
+      const stock = {
+        muse_starter: { available: m1b?.available ?? 0, claimed: m1b?.sold ?? 0, revoked: (m1b?.revoked ?? 0) + (m1b?.invalid ?? 0), effective_stock: m1b?.effective_stock ?? 0 },
+        muse_bisnis: { available: mbis?.available ?? 0, claimed: mbis?.sold ?? 0, revoked: (mbis?.revoked ?? 0) + (mbis?.invalid ?? 0), effective_stock: mbis?.effective_stock ?? 0 }
+      };
+      return json({ ok: true, stock, vault_summary: overview.summary, catalog });
+    }
     const [stock, catalog] = await Promise.all([
       listDigitalStockD1(env.DB),
       listMuseCatalogSnapshot(env.DB)
@@ -4957,27 +5170,42 @@ async function handleInternalMuseStock(request, env) {
   if (request.method === "POST") {
     let body = {};
     try { body = await request.json(); } catch { return json({ ok: false, error: "Invalid JSON" }, 400); }
-    const category = String(body.category || "muse_starter").toLowerCase();
-    let inputLines = "";
-    if (Array.isArray(body.accounts)) {
-      inputLines = body.accounts.map(a => {
-        const email = String(a?.email || "").trim();
-        const link = String(a?.link_inbox || a?.linkInbox || "").trim();
-        if (link) {
-          return `${String(a?.akun_muse || a?.akunMuse || a?.note || "Muse").trim()},${email},${link}`;
-        }
-        return `${email}|${String(a?.password || "").trim()}|${String(a?.note || a?.akun_muse || "Muse").trim()}`;
-      }).join("\n");
-    } else if (typeof body.lines === "string") {
-      inputLines = body.lines;
-    } else {
+    const category = String(body.product_type || body.category || "muse_1b").toLowerCase();
+    if (!Array.isArray(body.accounts) && typeof body.lines !== "string") {
       return json({ ok: false, error: "accounts or lines required" }, 400);
     }
     try {
-      const stub = digitalStockCoordinator(env, category);
-      const added = await stub.addDigitalStock(category, inputLines, "system:muse-sync");
+      let added;
+      let waiting = [];
+      if (vaultReady) {
+        added = await ingestVaultAccounts(env, {
+          productType: category,
+          accounts: Array.isArray(body.accounts) ? body.accounts : null,
+          lines: typeof body.lines === "string" ? body.lines : "",
+          source: String(body.source || "muke_generator"),
+          actor: "system:muse-sync"
+        });
+        const waitRows = await env.DB.prepare(
+          "SELECT f.order_id FROM digital_fulfillments f JOIN orders o ON o.order_id=f.order_id " +
+          "WHERE f.status='WAITING_STOCK' AND UPPER(o.sku)=? ORDER BY f.updated_at ASC LIMIT 20"
+        ).bind(added.sku).all();
+        waiting = (waitRows.results || []).map(r => String(r.order_id));
+      } else {
+        const legacyCat = category === "muse_1b" ? "muse_starter" : category;
+        const inputLines = Array.isArray(body.accounts)
+          ? body.accounts.map(a => {
+              const email = String(a?.email || "").trim();
+              const link = String(a?.link_inbox || a?.linkInbox || "").trim();
+              return link
+                ? `${String(a?.akun_muse || a?.akunMuse || a?.note || "Muse").trim()},${email},${link}`
+                : `${email}|${String(a?.password || "").trim()}|${String(a?.note || a?.akun_muse || "Muse").trim()}`;
+            }).join("\n")
+          : body.lines;
+        const stub = digitalStockCoordinator(env, legacyCat);
+        added = await stub.addDigitalStock(legacyCat, inputLines, "system:muse-sync");
+        waiting = added.waitingOrderIds || [];
+      }
       await invalidateStoreUiCaches(env);
-      const waiting = added.waitingOrderIds || [];
       let delivered = 0;
       for (const orderId of waiting) {
         const result = await deliverDigitalProductAfterPayment(env, orderId);
@@ -4992,13 +5220,23 @@ async function handleInternalMuseStock(request, env) {
   if (request.method === "DELETE") {
     let body = {};
     try { body = await request.json(); } catch { return json({ ok: false, error: "Invalid JSON" }, 400); }
-    const category = String(body.category || "muse_starter").toLowerCase();
+    const category = String(body.product_type || body.category || "muse_1b").toLowerCase();
     const email = String(body.email || "").trim();
-    if (!email) return json({ ok: false, error: "email required" }, 400);
+    const accountId = String(body.account_id || "").trim();
+    if (!email && !accountId) return json({ ok: false, error: "email or account_id required" }, 400);
     try {
-      const stub = digitalStockCoordinator(env, category);
-      const result = await stub.deleteDigitalStock(category, email, "system:muse-sync");
-      if (result.removed) await invalidateStoreUiCaches(env);
+      const result = vaultReady
+        ? await updateVaultAccountStatus(env, {
+            accountId,
+            email,
+            productType: category,
+            newStatus: String(body.status || "REVOKED"),
+            reason: String(body.reason || "api_delete"),
+            actor: "system:muse-sync"
+          })
+        : await digitalStockCoordinator(env, category === "muse_1b" ? "muse_starter" : category)
+            .deleteDigitalStock(category === "muse_1b" ? "muse_starter" : category, email, "system:muse-sync");
+      if (result.removed || result.updated) await invalidateStoreUiCaches(env);
       const catalog = await listMuseCatalogSnapshot(env.DB);
       return json({ ok: true, ...result, catalog });
     } catch (error) {
@@ -5006,6 +5244,173 @@ async function handleInternalMuseStock(request, env) {
     }
   }
   return json({ ok: false, error: "Method not allowed" }, 405);
+}
+
+async function handleAdminVault(request, env) {
+  if (!(await verifyDashboardAccess(request, env))) {
+    return json({ ok: false, error: "Sesi admin tidak valid atau kedaluwarsa." }, 401);
+  }
+  if (!env?.DB) return json({ ok: false, error: "D1 tidak tersedia." }, 503);
+  const url = new URL(request.url);
+
+  if (request.method === "GET") {
+    const overview = await getVaultOverview(env, {
+      productType: url.searchParams.get("product_type") || "",
+      status: url.searchParams.get("status") || "",
+      search: url.searchParams.get("search") || "",
+      limit: Number(url.searchParams.get("limit") || 40)
+    });
+    return json({ ok: true, ...overview });
+  }
+
+  let body = {};
+  try { body = await request.json(); } catch { return json({ ok: false, error: "JSON tidak valid." }, 400); }
+  const action = String(body?.action || "").trim();
+  try {
+    if (action === "ingest") {
+      const res = await ingestVaultAccounts(env, {
+        productType: body.product_type || "muse_1b",
+        accounts: Array.isArray(body.accounts) ? body.accounts : null,
+        lines: typeof body.lines === "string" ? body.lines : "",
+        source: String(body.source || "web_admin_import"),
+        actor: "web-admin"
+      });
+      await invalidateStoreUiCaches(env);
+      await recordAdminActivity(env, {
+        actorChannel: "web", actorId: "web-admin", action: "VAULT_BULK_IMPORT",
+        resourceType: "account_vault", resourceId: res.batch_id,
+        summary: { product_type: res.product_type, added: res.added, duplicate: res.duplicate }
+      });
+      return json({ ok: true, ...res }, 201);
+    }
+    if (action === "take_manual") {
+      const taken = await takeManualVaultAccount(env, {
+        productType: body.product_type || "muse_1b",
+        buyerName: body.buyer_name || "",
+        buyerId: body.buyer_id || "",
+        salePrice: Number(body.sale_price || 0),
+        saleChannel: body.sale_channel || "manual_admin",
+        notes: body.notes || "",
+        actor: "web-admin"
+      });
+      await invalidateStoreUiCaches(env);
+      await recordAdminActivity(env, {
+        actorChannel: "web", actorId: "web-admin", action: "VAULT_MANUAL_TAKE",
+        resourceType: "account_archive", resourceId: taken.archive_id,
+        summary: { product_type: taken.product_type, sku: taken.sku, order_ref: taken.order_ref, remaining_available: taken.remaining_available }
+      });
+      return json({ ok: true, ...taken }, 201);
+    }
+    if (action === "replace_warranty") {
+      const rep = await replaceWarrantyVaultAccount(env, {
+        archiveId: body.archive_id,
+        reason: body.reason || "Klaim garansi",
+        actor: "web-admin"
+      });
+      await invalidateStoreUiCaches(env);
+      await recordAdminActivity(env, {
+        actorChannel: "web", actorId: "web-admin", action: "VAULT_WARRANTY_REPLACE",
+        resourceType: "account_archive", resourceId: rep.new_archive_id,
+        summary: { old_archive_id: rep.old_archive_id, order_id: rep.order_id }
+      });
+      return json({ ok: true, ...rep });
+    }
+    if (action === "set_status") {
+      const upd = await updateVaultAccountStatus(env, {
+        accountId: body.account_id || "",
+        email: body.email || "",
+        productType: body.product_type || "",
+        newStatus: body.status || "REVOKED",
+        reason: body.reason || "",
+        actor: "web-admin"
+      });
+      await invalidateStoreUiCaches(env);
+      return json({ ok: true, ...upd });
+    }
+    if (action === "reveal") {
+      const revealed = await revealVaultCredentials(env, {
+        accountId: body.account_id || "",
+        archiveId: body.archive_id || ""
+      });
+      await recordAdminActivity(env, {
+        actorChannel: "web", actorId: "web-admin", action: "VAULT_CREDENTIAL_REVEALED",
+        resourceType: "account_vault", resourceId: revealed.archive_id || revealed.account_id,
+        summary: { product_type: revealed.product_type, sku: revealed.sku }
+      });
+      return json({ ok: true, ...revealed });
+    }
+    if (action === "save_mapping") {
+      const saved = await upsertVaultMapping(env.DB, {
+        product_type: body.product_type,
+        sku: body.sku,
+        label: body.label,
+        auto_deliver: body.auto_deliver !== false,
+        warranty_days: Number(body.warranty_days ?? 30),
+        active: body.active !== false
+      });
+      await syncAllVaultStocksToCatalog(env.DB);
+      await invalidateStoreUiCaches(env);
+      return json({ ok: true, mapping: saved });
+    }
+    if (action === "resync_stock") {
+      const expired = await expireStaleUnpaidOrders(env, { expireMinutes: 30, limit: 50, setOrderStatusFn: setOrderStatus });
+      const synced = await syncAllVaultStocksToCatalog(env.DB);
+      await invalidateStoreUiCaches(env);
+      return json({ ok: true, expired, synced });
+    }
+    return json({ ok: false, error: "Aksi vault tidak dikenal." }, 400);
+  } catch (error) {
+    return json({ ok: false, error: String(error?.message || "VAULT_ACTION_FAILED").slice(0, 200) }, 400);
+  }
+}
+
+async function handleAdminVaultExport(request, env) {
+  if (!(await verifyDashboardAccess(request, env))) {
+    return json({ ok: false, error: "Sesi admin tidak valid atau kedaluwarsa." }, 401);
+  }
+  const url = new URL(request.url);
+  const type = url.searchParams.get("type") === "archive" ? "archive" : "inventory";
+  const overview = await getVaultOverview(env, {
+    productType: url.searchParams.get("product_type") || "",
+    limit: 100
+  });
+  const rows = type === "archive"
+    ? [
+        ["archive_id", "account_id", "product_type", "sku", "sale_channel", "order_id", "buyer_name", "sale_price", "email_masked", "delivered_at", "warranty_until", "warranty_status", "notes"],
+        ...(overview.sold_archive || []).map(r => [
+          r.archive_id, r.account_id, r.product_type, r.sku, r.sale_channel, r.order_id,
+          r.buyer_name, r.sale_price, r.email_masked, r.delivered_at, r.warranty_until, r.warranty_status, r.notes
+        ])
+      ]
+    : [
+        ["account_id", "product_type", "sku", "email_masked", "account_label", "source", "batch_id", "status", "created_at", "updated_at"],
+        ...(overview.inventory || []).map(r => [
+          r.account_id, r.product_type, r.sku, r.email_masked, r.account_label,
+          r.source, r.batch_id, r.status, r.created_at, r.updated_at
+        ])
+      ];
+  const csv = csvText(rows);
+  const stamp = new Date().toISOString().slice(0, 10);
+  return new Response(csv, {
+    headers: {
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": `attachment; filename="seiton-vault-${type}-${stamp}.csv"`,
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff"
+    }
+  });
+}
+
+async function dispatchExpiredUnpaidOrders(env) {
+  const res = await expireStaleUnpaidOrders(env, {
+    expireMinutes: 30,
+    limit: 25,
+    setOrderStatusFn: setOrderStatus
+  });
+  if (res.expired > 0) {
+    await invalidateStoreUiCaches(env);
+  }
+  return res;
 }
 
 async function handleInternalMuseRunner(request, env) {
@@ -5056,6 +5461,7 @@ export {
   dispatchOperationalAlerts,
   dispatchSheetsMirrorOutbox,
   dispatchPaymentWebhookDeliveries,
+  dispatchExpiredUnpaidOrders,
   handleAdminLogin,
   handleAdminWebSessionRevoke,
   handleAdminPaymentMethods,
@@ -5070,6 +5476,8 @@ export {
   handleMutationIngest,
   handleAdminMutations,
   handleAdminWebhooks,
+  handleAdminVault,
+  handleAdminVaultExport,
   handleInternalMuseStock,
   handleInternalMuseRunner,
   handleTelegram

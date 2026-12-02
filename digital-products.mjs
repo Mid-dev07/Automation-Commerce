@@ -204,7 +204,7 @@ export async function addDigitalStockD1(env, categoryValue, input, actor) {
   }
   const results = await env.DB.batch(inserts);
   const added = results.reduce((sum, result) => sum + Number(result?.meta?.changes || 0), 0);
-  if (added) await syncStockCount(env.DB, category);
+  await syncStockCount(env.DB, category);
   if (env.MUSE_KV) {
     try {
       await env.MUSE_KV.put("stock:summary:" + category, JSON.stringify({
