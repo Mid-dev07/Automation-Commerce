@@ -13,6 +13,7 @@ import {
   getQrisCheckoutMode,
   buildDynamicQrisPayload,
   extractQrisMerchantProfile,
+  detectQrisIssuer,
   generateQrisUniqueCode,
   parseQrisPayload,
   MAX_QRIS_TRANSACTION_AMOUNT,
@@ -63,6 +64,15 @@ import {
   verifyMutationDeviceToken,
   sha256Hex
 } from "./payment-mutations.mjs";
+import {
+  parsePaymentAlertEmail,
+  buildEmailMutationDedupeKey
+} from "./payment-email-parser.mjs";
+import {
+  expireStaleQrisPaymentsD1,
+  reconcileSingleQrisOrder,
+  reconcilePendingQrisPayments
+} from "./qris-reconciler.mjs";
 import {
   validateWebhookTargetUrl,
   buildPaymentWebhookPayload,
@@ -3246,11 +3256,17 @@ async function createOrReuseQrisPayment(env, order) {
   }
   const staticPayload = String(env.QRIS_STATIC_PAYLOAD || "").trim();
   const merchant = extractQrisMerchantProfile(staticPayload);
-  const createdAt = new Date().toISOString();
+  const createdMs = Date.now();
+  const createdAt = new Date(createdMs).toISOString();
+  const expiresAt = new Date(createdMs + 30 * 60_000).toISOString();
+  await expireStaleQrisPaymentsD1(env.DB, createdAt);
+  const maxBudget = Math.min(999, MAX_QRIS_TRANSACTION_AMOUNT - baseAmount);
   for (let attempt = 0; attempt < 60; attempt++) {
-    const uniqueCodeText = generateQrisUniqueCode(
-      Math.min(999, MAX_QRIS_TRANSACTION_AMOUNT - baseAmount)
-    );
+    const uniqueCodeText = attempt < 16 && maxBudget >= 99
+      ? generateQrisUniqueCode(99)
+      : generateQrisUniqueCode(
+        Math.min(999, MAX_QRIS_TRANSACTION_AMOUNT - baseAmount)
+      );
     const uniqueCode = Number(uniqueCodeText);
     const expectedAmount = baseAmount + uniqueCode;
     if (!Number.isSafeInteger(expectedAmount) || expectedAmount <= baseAmount
@@ -3258,7 +3274,7 @@ async function createOrReuseQrisPayment(env, order) {
       throw new Error("QRIS_EXPECTED_AMOUNT_INVALID");
     }
     const collision = await env.DB.prepare(
-      "SELECT order_id FROM qris_payments WHERE expected_amount=? LIMIT 1"
+      "SELECT order_id FROM qris_payments WHERE expected_amount=? AND status NOT IN ('PAID','FAILED') LIMIT 1"
     ).bind(expectedAmount).first();
     if (collision) continue;
     const payload = mode === "DYNAMIC"
@@ -3266,19 +3282,20 @@ async function createOrReuseQrisPayment(env, order) {
       : staticPayload;
     try {
       await env.DB.prepare("INSERT INTO qris_payments " +
-        "(order_id,provider,provider_order_id,amount,currency,status,base_amount,unique_code," +
+        "(order_id,provider,provider_order_id,amount,currency,status,expires_at,base_amount,unique_code," +
         "expected_amount,qris_payload,merchant_name,merchant_city,qris_mode,created_at,updated_at) " +
-        "VALUES(?,'internal_qris',?,?,'IDR','PENDING',?,?,?,?,?,?,?,?,?)")
-        .bind(String(order.orderId),String(order.orderId),expectedAmount,baseAmount,uniqueCode,
+        "VALUES(?,'internal_qris',?,?,'IDR','PENDING',?,?,?,?,?,?,?,?,?,?)")
+        .bind(String(order.orderId),String(order.orderId),expectedAmount,expiresAt,baseAmount,uniqueCode,
           expectedAmount,payload,merchant.merchantName,merchant.merchantCity,mode,createdAt,createdAt).run();
       return await getQrisPaymentForOrder(env, order.orderId);
     } catch (error) {
       const raced = await getQrisPaymentForOrder(env, order.orderId);
       if (raced) return raced;
       const racedAmount = await env.DB.prepare(
-        "SELECT order_id FROM qris_payments WHERE expected_amount=? LIMIT 1"
+        "SELECT order_id FROM qris_payments WHERE expected_amount=? AND status NOT IN ('PAID','FAILED') LIMIT 1"
       ).bind(expectedAmount).first();
       if (racedAmount) continue;
+      if (String(error?.message || "").toLowerCase().includes("unique")) continue;
       throw error;
     }
   }
@@ -3452,8 +3469,41 @@ async function handleQrisStatusCheck(env, message, chatId, userId, orderId) {
   const lang = normalizeLang(langPref?.lang);
   const isEn = lang === "en";
   if (!order || String(order.customer_id) !== String(userId)) throw new Error("Pesanan tidak ditemukan untuk akun Telegram ini.");
-  const payment = await getQrisPaymentForOrder(env, orderId);
+  let payment = await getQrisPaymentForOrder(env, orderId);
   if (!payment) throw new Error("QRIS untuk pesanan ini belum dibuat. Buka kembali detail pesanan untuk membuat QR.");
+
+  if (payment.status !== "PAID" && String(order.payment_confirmation_status).toUpperCase() !== "DISETUJUI") {
+    try {
+      const reconciled = await reconcileSingleQrisOrder(env, orderId, buildQrisReconcilerHooks());
+      if (reconciled.status === "MATCHED" || reconciled.status === "ALREADY_PAID") {
+        await updateTelegramMessage(env, message, {
+          text: isEn
+            ? "✅ QRIS payment for " + orderId + " has been verified automatically! Check your receipt/account delivery or tap below to claim."
+            : "✅ Pembayaran QRIS untuk " + orderId + " berhasil diverifikasi otomatis! Cek resi/pengiriman produk Anda atau klik tombol di bawah.",
+          replyMarkup: customerOrderActionsKeyboard(orderId, lang, { includeClaim: true }),
+          clearMedia: true
+        });
+        return;
+      }
+      if (reconciled.status === "EXPIRED") {
+        await updateTelegramMessage(env, message, {
+          text: isEn
+            ? "⌛ QRIS invoice for " + orderId + " has expired (30 minutes). Please place a new order from the catalog."
+            : "⌛ Tagihan QRIS untuk " + orderId + " telah kedaluwarsa (30 menit). Silakan buat pesanan baru dari katalog.",
+          replyMarkup: { inline_keyboard: [
+            [{ text: isEn ? "🛍️ Open Catalog" : "🛍️ Buka Katalog", callback_data: "nav:catalog", style: "primary" }],
+            [{ text: isEn ? "🏠 Main Menu" : "🏠 Menu Utama", callback_data: "nav:home", style: "primary" }]
+          ] },
+          clearMedia: true
+        });
+        return;
+      }
+      payment = await getQrisPaymentForOrder(env, orderId) || payment;
+    } catch (reconcileErr) {
+      console.warn(JSON.stringify({ level: "warn", event: "qris_status_check_reconcile", order_id: orderId, message: String(reconcileErr?.message || reconcileErr).slice(0, 140) }));
+    }
+  }
+
   if (payment.status === "PAID" || String(order.payment_confirmation_status).toUpperCase() === "DISETUJUI") {
     await updateTelegramMessage(env, message, {
       text: isEn
@@ -3520,25 +3570,29 @@ async function runQrisReceiptOcr(env, fileId, mimeType) {
   if (!fileResponse.ok) throw new Error("TELEGRAM_PROOF_DOWNLOAD_FAILED");
   const bytes = new Uint8Array(await fileResponse.arrayBuffer());
   if (!bytes.length || bytes.byteLength > 4 * 1024 * 1024) {
-    return { status: "UNAVAILABLE", extraction: {}, evaluation: null, reason: "PROOF_IMAGE_SIZE_LIMIT" };
+    return { status: "UNAVAILABLE", extraction: {}, evaluation: null, receiptSha256: "", reason: "PROOF_IMAGE_SIZE_LIMIT" };
   }
+  const shaBuf = await crypto.subtle.digest("SHA-256", bytes);
+  const receiptSha256 = Array.from(new Uint8Array(shaBuf), b => b.toString(16).padStart(2, "0")).join("");
   const image = "data:" + mime + ";base64," + bytesToBase64(bytes);
   const response = await env.AI.run("@cf/moondream/moondream3.1-9B-A2B", {
     task: "query",
     image,
-    question: "Baca screenshot bukti pembayaran Indonesia ini. Ekstrak HANYA data yang benar-benar terlihat. Balas JSON valid saja dengan properti amount (integer rupiah tanpa pemisah atau null), merchant_name (string atau null), transaction_datetime (string format ISO 8601 atau null), transaction_reference (string atau null), confidence (angka 0 sampai 1). Jangan menebak data yang tidak terlihat. Jangan menyatakan pembayaran asli atau dana sudah diterima."
+    question: "Baca screenshot bukti pembayaran Indonesia ini. Ekstrak HANYA data yang benar-benar terlihat. Balas JSON valid saja dengan properti: amount (integer rupiah tanpa pemisah atau null), merchant_name (string atau null), transaction_datetime (string format ISO 8601 atau null), transaction_reference (string RRN/No Ref atau null), payment_status (SUCCESS, PENDING, FAILED, atau UNKNOWN), payer_app (GoPay, DANA, BCA, BRI, Mandiri, ShopeePay, OVO, atau null), confidence (angka 0 sampai 1). Jangan menebak data yang tidak terlihat. Jangan menyatakan pembayaran asli atau dana sudah diterima."
   });
   const raw = String(response?.answer || response?.response || response?.description || response?.result || "");
   const jsonMatch = raw.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) return { status: "REVIEW", extraction: { raw_text: raw.slice(0, 1200) }, evaluation: null, reason: "OCR_RESPONSE_NOT_JSON" };
+  if (!jsonMatch) return { status: "REVIEW", extraction: { raw_text: raw.slice(0, 1200) }, evaluation: null, receiptSha256, reason: "OCR_RESPONSE_NOT_JSON" };
   let extracted;
   try { extracted = JSON.parse(jsonMatch[0]); }
-  catch { return { status: "REVIEW", extraction: { raw_text: raw.slice(0, 1200) }, evaluation: null, reason: "OCR_JSON_INVALID" }; }
-  return { status: "EXTRACTED", extraction: {
+  catch { return { status: "REVIEW", extraction: { raw_text: raw.slice(0, 1200) }, evaluation: null, receiptSha256, reason: "OCR_JSON_INVALID" }; }
+  return { status: "EXTRACTED", receiptSha256, extraction: {
     amount: extracted.amount ?? extracted.amount_idr ?? null,
     merchant_name: String(extracted.merchant_name || "").slice(0,100),
     transaction_datetime: String(extracted.transaction_datetime || extracted.transaction_at || "").slice(0,100),
     transaction_reference: String(extracted.transaction_reference || extracted.reference || "").slice(0,120),
+    payment_status: String(extracted.payment_status || extracted.status || "UNKNOWN").slice(0,40),
+    payer_app: String(extracted.payer_app || "").slice(0,60),
     confidence: Number.isFinite(Number(extracted.confidence)) ? Number(extracted.confidence) : null
   }, evaluation: null, reason: "" };
 }
@@ -3763,23 +3817,33 @@ async function handlePaymentProofUpload(env, message, chatId, userId) {
       ? await env.DB.prepare("SELECT order_id FROM qris_payments WHERE receipt_file_unique_id=? AND order_id<>? LIMIT 1")
           .bind(fileUniqueId,orderId).first()
       : null;
-    if (duplicateFile) {
+    const receiptSha256 = String(ocr?.receiptSha256 || "");
+    let duplicateSha256 = null;
+    if (receiptSha256) {
+      try {
+        duplicateSha256 = await env.DB.prepare("SELECT order_id FROM qris_payments WHERE receipt_sha256=? AND order_id<>? LIMIT 1")
+          .bind(receiptSha256, orderId).first();
+      } catch {}
+    }
+    if (duplicateFile || duplicateSha256) {
       ocrStatus = "MISMATCH";
       evaluation = evaluation || { amount: null, merchantName: "", transactionAt: "", reference: "", confidence: null, reasons: [] };
       evaluation.status = "MISMATCH";
-      evaluation.reasons.push("RECEIPT_FILE_ALREADY_USED");
+      if (duplicateFile) evaluation.reasons.push("RECEIPT_FILE_ALREADY_USED");
+      if (duplicateSha256) evaluation.reasons.push("RECEIPT_IMAGE_HASH_ALREADY_USED");
     }
 
+    const isDuplicateProof = Boolean(duplicateFile || duplicateSha256);
     const paymentStatus = ocrStatus === "MATCHED" ? "OCR_MATCHED"
       : ocrStatus === "MISMATCH" ? "OCR_MISMATCH" : "REVIEW";
     const extractedAmount = evaluation?.amount ?? null;
     const extractedMerchant = evaluation?.merchantName || ocr.extraction?.merchant_name || "";
     const extractedAt = evaluation?.transactionAt || "";
-    const extractedRef = duplicateFile ? "" : (evaluation?.reference || "");
+    const extractedRef = isDuplicateProof ? "" : (evaluation?.reference || "");
     const checkedAt = new Date().toISOString();
     const resultJson = JSON.stringify({
       status: ocrStatus,
-      reason: duplicateFile ? "RECEIPT_FILE_ALREADY_USED" : (ocr.reason || ""),
+      reason: isDuplicateProof ? "RECEIPT_FILE_ALREADY_USED" : (ocr.reason || ""),
       extraction: ocr.extraction || {},
       evaluation: evaluation || null
     }).slice(0, 8000);
@@ -3787,17 +3851,35 @@ async function handlePaymentProofUpload(env, message, chatId, userId) {
       "UPDATE qris_payments SET status=?,receipt_file_id=?,receipt_file_unique_id=?,receipt_file_type=?," +
       "receipt_uploaded_at=?,ocr_status=?,ocr_result_json=?,ocr_amount=?,ocr_merchant_name=?," +
       "ocr_transaction_at=?,ocr_reference=?,ocr_confidence=?,ocr_checked_at=?,updated_at=? WHERE order_id=?"
-    ).bind(paymentStatus,fileId,duplicateFile ? "" : fileUniqueId,mimeType || fileType,checkedAt,
+    ).bind(paymentStatus,fileId,isDuplicateProof ? "" : fileUniqueId,mimeType || fileType,checkedAt,
       ocrStatus,resultJson,extractedAmount,extractedMerchant,extractedAt,extractedRef,
       evaluation?.confidence ?? null,checkedAt,checkedAt,orderId).run();
+    if (receiptSha256 && !isDuplicateProof) {
+      try {
+        await env.DB.prepare("UPDATE qris_payments SET receipt_sha256=? WHERE order_id=?").bind(receiptSha256, orderId).run();
+      } catch {}
+    }
+
+    // Cross-check server-side mutations (email alert / listener) first — stronger than screenshot OCR.
+    try {
+      const reconciled = await reconcileSingleQrisOrder(env, orderId, buildQrisReconcilerHooks());
+      if (reconciled.status === "MATCHED") {
+        return;
+      }
+    } catch {}
 
     const moneyText = extractedAmount === null ? "nominal tidak terbaca" : rupiah(extractedAmount);
     ocrSummary = "Pembacaan otomatis: " + ocrStatus + " (" + moneyText + ").";
-    const qrisAutoMatch = !duplicateFile && ocrStatus !== "MISMATCH" && (
-      ocrStatus === "MATCHED" ||
-      (extractedAmount !== null && Number(extractedAmount) === Number(qrisPayment.expected_amount))
-    );
-    if (qrisAutoMatch && intlConfig.auto_verify_qris_ocr) {
+    const strictOcrAutoMatch = !isDuplicateProof
+      && ocrStatus === "MATCHED"
+      && extractedAmount !== null
+      && Number(extractedAmount) === Number(qrisPayment.expected_amount)
+      && evaluation?.merchantStatus === "MATCHED"
+      && evaluation?.timestampStatus === "MATCHED"
+      && evaluation?.paymentStatus !== "FAILED"
+      && evaluation?.paymentStatus !== "PENDING"
+      && Number(evaluation?.confidence || 0) >= 0.80;
+    if (strictOcrAutoMatch && intlConfig.auto_verify_qris_ocr) {
       try {
         const approved = await approvePaymentAndIssueTicket(env, orderId, "auto:qris-ocr");
         let autoDelivered = false;
@@ -4815,35 +4897,49 @@ async function dispatchTelegramMessagingOutbox(env, limit = 20) {
 }
 
 
-async function handleMutationIngest(request, env) {
-  const token = request.headers.get("X-Device-Token") || "";
-  const auth = await verifyMutationDeviceToken(env, token);
-  if (!auth.ok) {
-    return json({ ok: false, error: "Device token tidak valid." }, 401);
-  }
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return json({ ok: false, error: "Payload JSON tidak valid." }, 400);
-  }
-
-  const nowIso = new Date().toISOString();
-  if (env?.DB && auth.deviceId !== "env-device") {
+async function finalizeMutationApproval(env, approved, candidate, parsed, actor) {
+  let receiptSent = false;
+  let webhooksEnqueued = 0;
+  if (!approved.alreadyApproved) {
+    await mirrorTransactionalOrder(env, approved);
+    await Promise.allSettled([
+      cleanupStoredQrisMessage(env, String(approved.order_id)),
+      invalidateStoreUiCaches(env)
+    ]);
     try {
-      await env.DB.prepare("UPDATE payment_listener_devices SET last_seen_at=? WHERE device_id=?")
-        .bind(nowIso, auth.deviceId).run();
-    } catch {
-      // Best-effort heartbeat update.
+      const row = orderToSheetRow(approved);
+      await sendPickupReceipt(env, String(approved.customer_id), row, String(approved.order_id), String(approved.receipt_code));
+      let autoDelivered = false;
+      try {
+        const delivered = await deliverDigitalProductAfterPayment(env, String(approved.order_id));
+        autoDelivered = Boolean(delivered?.handled && (delivered.status === "DELIVERED" || delivered.status === "ALREADY_DELIVERED"));
+      } catch {}
+      await sendVerifiedProductClaimToCustomer(env, String(approved.customer_id), row, String(approved.receipt_code), { actor, autoDelivered });
+      receiptSent = true;
+    } catch (error) {
+      console.error(JSON.stringify({ level: "error", event: "mutation_receipt_delivery", order_id: approved.order_id, message: String(error?.message || error).slice(0, 200) }));
+    }
+    const webhookPayload = buildPaymentWebhookPayload("payment.paid", approved, candidate, parsed);
+    const queued = await enqueuePaymentWebhookDeliveries(env, "payment.paid", webhookPayload);
+    webhooksEnqueued = queued.enqueued;
+    if (queued.enqueued > 0) {
+      await dispatchPaymentWebhookDeliveries(env, 10).catch(() => {});
     }
   }
+  return { receiptSent, webhooksEnqueued };
+}
 
-  const parsed = parseMutationNotification(body);
-  if (auth.allowedApps?.length && parsed.sourceApp && !auth.allowedApps.includes(parsed.sourceApp)) {
-    return json({ ok: true, status: "IGNORED", reason: "APP_NOT_ALLOWED" });
-  }
+function buildQrisReconcilerHooks() {
+  return {
+    approveByMutation: (env, orderId, mutationInfo, actor) =>
+      approvePaymentByMutationTransactional(env, orderId, mutationInfo, actor),
+    onApproved: (env, approved, candidate, parsed, actor) =>
+      finalizeMutationApproval(env, approved, candidate, parsed, actor)
+  };
+}
 
-  const dedupeKey = await buildMutationDedupeKey(parsed);
+async function processParsedMutationRecord(env, auth, parsed, dedupeKey) {
+  const nowIso = new Date().toISOString();
   const mutationId = "mut_" + crypto.randomUUID().replace(/-/g, "").slice(0, 20);
   const initialStatus = parsed.accepted ? "UNMATCHED" : "IGNORED";
 
@@ -4883,6 +4979,8 @@ async function handleMutationIngest(request, env) {
     return json({ ok: false, error: "Lapisan transaksi D1 belum siap." }, 503);
   }
 
+  await expireStaleQrisPaymentsD1(env.DB, nowIso);
+
   const candidate = await env.DB.prepare(
     `SELECT qp.order_id, qp.provider_order_id, qp.base_amount, qp.unique_code, qp.expected_amount, qp.expires_at
      FROM qris_payments qp
@@ -4921,34 +5019,7 @@ async function handleMutationIngest(request, env) {
       "UPDATE payment_mutations SET match_status='MATCHED', matched_order_id=?, match_note='AUTO_APPROVED', processed_at=? WHERE mutation_id=?"
     ).bind(String(candidate.order_id), new Date().toISOString(), mutationId).run();
 
-    let receiptSent = false;
-    let webhooksEnqueued = 0;
-    if (!approved.alreadyApproved) {
-      await mirrorTransactionalOrder(env, approved);
-      await Promise.allSettled([
-        cleanupStoredQrisMessage(env, String(approved.order_id)),
-        invalidateStoreUiCaches(env)
-      ]);
-      try {
-        const row = orderToSheetRow(approved);
-        await sendPickupReceipt(env, String(approved.customer_id), row, String(approved.order_id), String(approved.receipt_code));
-        let autoDelivered = false;
-        try {
-          const delivered = await deliverDigitalProductAfterPayment(env, String(approved.order_id));
-          autoDelivered = Boolean(delivered?.handled && (delivered.status === "DELIVERED" || delivered.status === "ALREADY_DELIVERED"));
-        } catch {}
-        await sendVerifiedProductClaimToCustomer(env, String(approved.customer_id), row, String(approved.receipt_code), { actor, autoDelivered });
-        receiptSent = true;
-      } catch (error) {
-        console.error(JSON.stringify({ level: "error", event: "mutation_receipt_delivery", order_id: approved.order_id, message: String(error?.message || error).slice(0, 200) }));
-      }
-      const webhookPayload = buildPaymentWebhookPayload("payment.paid", approved, candidate, parsed);
-      const queued = await enqueuePaymentWebhookDeliveries(env, "payment.paid", webhookPayload);
-      webhooksEnqueued = queued.enqueued;
-      if (queued.enqueued > 0) {
-        await dispatchPaymentWebhookDeliveries(env, 10).catch(() => {});
-      }
-    }
+    const { receiptSent, webhooksEnqueued } = await finalizeMutationApproval(env, approved, candidate, parsed, actor);
 
     return json({
       ok: true,
@@ -4969,6 +5040,76 @@ async function handleMutationIngest(request, env) {
   }
 }
 
+async function handleMutationIngest(request, env) {
+  const token = request.headers.get("X-Device-Token") || "";
+  const auth = await verifyMutationDeviceToken(env, token);
+  if (!auth.ok) {
+    return json({ ok: false, error: "Device token tidak valid." }, 401);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: "Payload JSON tidak valid." }, 400);
+  }
+
+  const nowIso = new Date().toISOString();
+  if (env?.DB && auth.deviceId !== "env-device") {
+    try {
+      await env.DB.prepare("UPDATE payment_listener_devices SET last_seen_at=? WHERE device_id=?")
+        .bind(nowIso, auth.deviceId).run();
+    } catch {}
+  }
+
+  const parsed = parseMutationNotification(body);
+  if (auth.allowedApps?.length && parsed.sourceApp && !auth.allowedApps.includes(parsed.sourceApp)) {
+    return json({ ok: true, status: "IGNORED", reason: "APP_NOT_ALLOWED" });
+  }
+
+  const dedupeKey = await buildMutationDedupeKey(parsed);
+  return processParsedMutationRecord(env, auth, parsed, dedupeKey);
+}
+
+async function handleEmailMutationIngest(request, env) {
+  const internalSecret = String(env?.MUTATION_EMAIL_SECRET || "").trim();
+  const suppliedSecret = String(request.headers.get("X-Internal-Email-Secret") || "").trim();
+  let auth;
+  if (internalSecret && suppliedSecret && constantTimeEqual(suppliedSecret, internalSecret)) {
+    auth = { ok: true, deviceId: "cloud-email-router", label: "Cloud Email Alert", allowedApps: [] };
+  } else {
+    const token = request.headers.get("X-Device-Token") || "";
+    auth = await verifyMutationDeviceToken(env, token);
+  }
+  if (!auth.ok) {
+    return json({ ok: false, error: "Token atau secret email mutasi tidak valid." }, 401);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: "Payload JSON email tidak valid." }, 400);
+  }
+
+  const nowIso = new Date().toISOString();
+  if (env?.DB && auth.deviceId !== "env-device" && auth.deviceId !== "cloud-email-router") {
+    try {
+      await env.DB.prepare("UPDATE payment_listener_devices SET last_seen_at=? WHERE device_id=?")
+        .bind(nowIso, auth.deviceId).run();
+    } catch {}
+  }
+
+  const parsed = parsePaymentAlertEmail(body, {
+    extraTrustedSenders: String(env?.MUTATION_EMAIL_TRUSTED_SENDERS || "")
+  });
+  const dedupeKey = await buildEmailMutationDedupeKey(parsed);
+  return processParsedMutationRecord(env, auth, parsed, dedupeKey);
+}
+
+async function dispatchPendingQrisReconciliation(env, limit = 25) {
+  return reconcilePendingQrisPayments(env, buildQrisReconcilerHooks(), limit);
+}
+
 async function handleAdminMutations(request, env) {
   if (!(await verifyDashboardAccess(request, env))) {
     return json({ ok: false, error: "Sesi admin tidak valid atau kedaluwarsa." }, 401);
@@ -4977,15 +5118,38 @@ async function handleAdminMutations(request, env) {
 
   if (request.method === "GET") {
     try {
-      const [mutationsRes, devicesRes] = await Promise.all([
+      const [mutationsRes, devicesRes, pendingCountRow, unmatchedCountRow] = await Promise.all([
         env.DB.prepare(
           "SELECT mutation_id, device_id, source_app, title, extracted_amount, match_status, matched_order_id, match_note, received_at, processed_at FROM payment_mutations ORDER BY received_at DESC LIMIT 50"
         ).all(),
         env.DB.prepare(
           "SELECT device_id, label, allowed_apps_json, enabled, last_seen_at, created_at, revoked_at FROM payment_listener_devices ORDER BY created_at DESC LIMIT 20"
-        ).all()
+        ).all(),
+        env.DB.prepare(
+          "SELECT COUNT(*) AS c FROM qris_payments WHERE status NOT IN ('PAID','FAILED')"
+        ).first().catch(() => ({ c: 0 })),
+        env.DB.prepare(
+          "SELECT COUNT(*) AS c FROM payment_mutations WHERE match_status = 'UNMATCHED'"
+        ).first().catch(() => ({ c: 0 }))
       ]);
-      return json({ ok: true, mutations: mutationsRes.results || [], devices: devicesRes.results || [] });
+      let issuerInfo = { issuer: "UNCONFIGURED", recommendedMode: "STATIC_FALLBACK", supportsDynamicNotify: false, note: "" };
+      try {
+        if (env?.QRIS_STATIC_PAYLOAD) issuerInfo = detectQrisIssuer(env.QRIS_STATIC_PAYLOAD);
+      } catch {}
+      return json({
+        ok: true,
+        mutations: mutationsRes.results || [],
+        devices: devicesRes.results || [],
+        qris_health: {
+          active_mode: getQrisCheckoutMode(env),
+          detected_issuer: issuerInfo.issuer,
+          recommended_mode: issuerInfo.recommendedMode,
+          supports_dynamic_notify: issuerInfo.supportsDynamicNotify,
+          note: issuerInfo.note,
+          active_pending_qris: Number(pendingCountRow?.c || 0),
+          unmatched_mutations: Number(unmatchedCountRow?.c || 0)
+        }
+      });
     } catch {
       return json({ ok: false, error: "Tabel mutasi belum dimigrasi (0015)." }, 503);
     }
@@ -5017,6 +5181,11 @@ async function handleAdminMutations(request, env) {
       "UPDATE payment_listener_devices SET enabled=0, revoked_at=? WHERE device_id=?"
     ).bind(nowIso, deviceId).run();
     return json({ ok: true, revoked: deviceId });
+  }
+
+  if (action === "reconcile_now") {
+    const result = await dispatchPendingQrisReconciliation(env, 30);
+    return json({ ok: true, ...result });
   }
 
   return json({ ok: false, error: "Aksi tidak dikenal." }, 400);
@@ -5407,10 +5576,11 @@ async function dispatchExpiredUnpaidOrders(env) {
     limit: 25,
     setOrderStatusFn: setOrderStatus
   });
-  if (res.expired > 0) {
+  const qrisExpired = await expireStaleQrisPaymentsD1(env.DB);
+  if (res.expired > 0 || qrisExpired.expired > 0) {
     await invalidateStoreUiCaches(env);
   }
-  return res;
+  return { ...res, expiredQris: qrisExpired.expired };
 }
 
 async function handleInternalMuseRunner(request, env) {
@@ -5461,6 +5631,7 @@ export {
   dispatchOperationalAlerts,
   dispatchSheetsMirrorOutbox,
   dispatchPaymentWebhookDeliveries,
+  dispatchPendingQrisReconciliation,
   dispatchExpiredUnpaidOrders,
   handleAdminLogin,
   handleAdminWebSessionRevoke,
@@ -5474,6 +5645,7 @@ export {
   handleAdminActivityAudit,
   handleAdminDashboardExport,
   handleMutationIngest,
+  handleEmailMutationIngest,
   handleAdminMutations,
   handleAdminWebhooks,
   handleAdminVault,

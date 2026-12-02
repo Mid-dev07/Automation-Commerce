@@ -3,12 +3,20 @@
 Dokumen ini menjelaskan cara menghubungkan notifikasi **GoPay Merchant / GoBiz** dari perangkat Android ke `seiton-order-bot` (`POST /api/v1/mutations/ingest`) serta cara memverifikasi webhook `HMAC-SHA256` di situs penerima.
 
 ## 1. Prasyarat Migrasi & Mode QRIS
-- Pastikan `QRIS_STATIC_FALLBACK_ENABLED=true` tetap aktif (wajib untuk GoPay Merchant karena GoPay Merchant hanya mengirim notifikasi pembayaran masuk pada QRIS statis dengan nominal unik).
-- Terapkan migrasi D1 `migrations/0015_payment_mutations_and_webhooks.sql` saat siap rilis produksi:
-  ```bash
-  npx wrangler d1 migrations apply <NAMA_DB_D1> --remote
-  ```
-- Buat Device Token melalui Admin Dashboard → **Metode Pembayaran** → **Listener Mutasi Android** → **Buat Device Token** (token `dt_...` hanya ditampilkan sekali; server hanya menyimpan hash SHA-256).
+- Pastikan `QRIS_STATIC_FALLBACK_ENABLED=true` tetap aktif (wajib untuk GoPay Merchant karena GoPay Merchant sering tidak mengirim notifikasi pembayaran masuk pada QRIS dinamis buatan sendiri `Tag 01=12`).
+- Terapkan migrasi D1 `migrations/0015_payment_mutations_and_webhooks.sql` dan `migrations/0017_qris_engine_optimization.sql` (untuk daur ulang kode unik otomatis setelah 30 menit/lunas, anti-duplikat hash gambar bukti `receipt_sha256`, dan indeks rekonsiliasi cepat).
+- Buat Device Token melalui Admin Dashboard → **Metode Pembayaran** → **Auto-Verifikasi Mutasi QRIS** → **Buat Device Token** (token `dt_...` hanya ditampilkan sekali; server hanya menyimpan hash SHA-256).
+
+## 1B. Jalur Zero-HP — Cloud Email Mutasi (Google Apps Script / Email Routing)
+Jika tidak ingin bergantung pada aplikasi pembaca notifikasi di HP Android, gunakan jalur email notifikasi bank/merchant yang berjalan 100% di cloud:
+1. Endpoint server: `POST https://<domain-worker-anda>/api/v1/mutations/email-ingest`
+   - Header: `X-Device-Token: dt_<TOKEN>` (atau `X-Internal-Email-Secret` jika dikirim dari Cloudflare Email Worker).
+   - Body JSON: `{ "from": "...", "subject": "...", "text": "...", "message_id": "...", "received_at": "..." }`
+2. **Setup Google Apps Script (gratis 24/7 di akun Gmail owner):**
+   - Salin file `paymentEmailPoller.gs` ke [script.google.com](https://script.google.com).
+   - Isi Script Properties `SEITON_INGEST_URL` dan `SEITON_DEVICE_TOKEN`.
+   - Jalankan `setupPaymentEmailTrigger()` sekali → skrip akan mengecek email mutasi bank/merchant tiap 1 menit dan mengirimkannya ke Worker.
+3. **Active Auto-Reconciler:** Cron Worker (tiap 5 menit) dan tombol **`🔄 Periksa Status Pembayaran`** di Telegram secara otomatis mencocokkan order QRIS aktif dengan mutasi `UNMATCHED` yang masuk, melunaskan order, mengirim resi + produk Account Vault, dan men-trigger webhook.
 
 ## 2. Setup Android Listener (MacroDroid / Tasker)
 Aktifkan izin **Notification Access** dan nonaktifkan **Battery Optimization** untuk MacroDroid/Tasker serta GoPay Merchant.

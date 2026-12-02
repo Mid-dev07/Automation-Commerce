@@ -206,6 +206,85 @@ export function extractQrisMerchantProfile(payload) {
   };
 }
 
+export function detectQrisIssuer(payload) {
+  const parsed = parseQrisPayload(payload);
+  const merchantTags = parsed.fields
+    .filter(field => Number(field.tag) >= 26 && Number(field.tag) <= 51)
+    .map(field => String(field.value || "").toUpperCase())
+    .join(" ");
+
+  if (/GOPAY|GOBIZ|GOJEK/.test(merchantTags)) {
+    return {
+      issuer: "GOPAY_MERCHANT",
+      recommendedMode: "STATIC_FALLBACK",
+      supportsDynamicNotify: false,
+      note: "GoPay Merchant sering tidak memicu notifikasi pada QRIS dinamis buatan sendiri (Tag 01=12); gunakan STATIC_FALLBACK + kode unik atau verifikasi email/OCR."
+    };
+  }
+  if (/DANA/.test(merchantTags)) {
+    return {
+      issuer: "DANA",
+      recommendedMode: "DYNAMIC",
+      supportsDynamicNotify: true,
+      note: "DANA mendukung QRIS dinamis Tag 01=12 + Tag 54."
+    };
+  }
+  if (/SHOPEE|AIRPAY/.test(merchantTags)) {
+    return {
+      issuer: "SHOPEE_PARTNER",
+      recommendedMode: "DYNAMIC",
+      supportsDynamicNotify: true,
+      note: "ShopeePay/AirPay mendukung QRIS dinamis."
+    };
+  }
+  if (/BCA/.test(merchantTags)) {
+    return {
+      issuer: "BCA",
+      recommendedMode: "DYNAMIC",
+      supportsDynamicNotify: true,
+      note: "BCA Merchant mendukung QRIS dinamis atau mode kompatibel."
+    };
+  }
+  if (/BRI|BRIMO/.test(merchantTags)) {
+    return {
+      issuer: "BRI",
+      recommendedMode: "DYNAMIC",
+      supportsDynamicNotify: true,
+      note: "BRI Merchant mendukung QRIS dinamis."
+    };
+  }
+  if (/MANDIRI|LIVIN/.test(merchantTags)) {
+    return {
+      issuer: "MANDIRI",
+      recommendedMode: "DYNAMIC",
+      supportsDynamicNotify: true,
+      note: "Mandiri Livin' Usaha mendukung QRIS dinamis."
+    };
+  }
+  if (/OVO|VISIONET/.test(merchantTags)) {
+    return {
+      issuer: "OVO",
+      recommendedMode: "COMPATIBLE",
+      supportsDynamicNotify: true,
+      note: "Gunakan mode COMPATIBLE atau DYNAMIC sesuai perilaku scanner."
+    };
+  }
+  if (/LINKAJA|FINET/.test(merchantTags)) {
+    return {
+      issuer: "LINKAJA",
+      recommendedMode: "DYNAMIC",
+      supportsDynamicNotify: true,
+      note: "LinkAja Merchant mendukung QRIS dinamis."
+    };
+  }
+  return {
+    issuer: "GENERIC",
+    recommendedMode: "DYNAMIC",
+    supportsDynamicNotify: true,
+    note: "Issuer standar QRIS MPM."
+  };
+}
+
 export function generateQrisUniqueCode(maxCode = 999) {
   const ceiling = Number(maxCode);
   if (!Number.isInteger(ceiling) || ceiling < 1 || ceiling > 999) {
@@ -266,6 +345,21 @@ function normalizedMerchantTokens(value) {
     .filter(token => token.length >= 3 && !["TOKO","PT","CV","TBK","IDR","INDONESIA"].includes(token));
 }
 
+function normalizeReceiptPaymentStatus(value) {
+  const text = clean(value, 40).toUpperCase();
+  if (!text) return "UNKNOWN";
+  if (/^(SUCCESS|SUCCEEDED|BERHASIL|SUKSES|SELESAI|COMPLETED|SETTLED|LUNAS|TERBAYAR|OK)$/.test(text)) {
+    return "SUCCESS";
+  }
+  if (/^(FAILED|GAGAL|REJECTED|DITOLAK|CANCELLED|CANCELED|DIBATALKAN|EXPIRED|KEDALUWARSA|ERROR)$/.test(text)) {
+    return "FAILED";
+  }
+  if (/^(PENDING|PROCESSING|DIPROSES|MENUNGGU|WAIT|WAITING)$/.test(text)) {
+    return "PENDING";
+  }
+  return "UNKNOWN";
+}
+
 /** Extracted fields are a screening signal only, never proof of settlement. */
 export function evaluateQrisReceipt(expected, extracted) {
   const expectedAmount = Number(expected?.expectedAmount);
@@ -282,6 +376,7 @@ export function evaluateQrisReceipt(expected, extracted) {
   const timestampStatus = !extractedAt || !Number.isFinite(createdAt) ? "UNKNOWN"
     : Date.parse(extractedAt) < createdAt - 5 * 60 * 1000 || Date.parse(extractedAt) > Date.now() + 5 * 60 * 1000
       ? "MISMATCH" : "MATCHED";
+  const paymentStatus = normalizeReceiptPaymentStatus(extracted?.payment_status || extracted?.status);
   const confidence = Number(extracted?.confidence);
   const reasons = [];
   if (actualAmount === null) reasons.push("AMOUNT_NOT_READ");
@@ -290,14 +385,18 @@ export function evaluateQrisReceipt(expected, extracted) {
   else if (merchantStatus !== "MATCHED") reasons.push("MERCHANT_UNCERTAIN");
   if (timestampStatus === "MISMATCH") reasons.push("TIMESTAMP_OUT_OF_RANGE");
   else if (timestampStatus !== "MATCHED") reasons.push("TIMESTAMP_NOT_READ");
+  if (paymentStatus === "FAILED") reasons.push("PAYMENT_STATUS_FAILED");
+  else if (paymentStatus === "PENDING") reasons.push("PAYMENT_STATUS_PENDING");
   let status = "REVIEW";
   if (actualAmount !== null && actualAmount !== expectedAmount) status = "MISMATCH";
-  else if (merchantStatus === "MISMATCH" || timestampStatus === "MISMATCH") status = "MISMATCH";
+  else if (merchantStatus === "MISMATCH" || timestampStatus === "MISMATCH" || paymentStatus === "FAILED") status = "MISMATCH";
+  else if (paymentStatus === "PENDING") status = "REVIEW";
   else if (actualAmount === expectedAmount && merchantStatus === "MATCHED" && timestampStatus === "MATCHED"
     && confidence !== null && confidence >= 0.65) status = "MATCHED";
   return {
     status, amount: actualAmount, merchantName: actualMerchant, merchantStatus,
-    transactionAt: extractedAt, timestampStatus,
+    transactionAt: extractedAt, timestampStatus, paymentStatus,
+    payerApp: clean(extracted?.payer_app || extracted?.payerApp, 60),
     reference: clean(extracted?.transaction_reference || extracted?.reference, 120),
     confidence: Number.isFinite(confidence) ? Math.max(0, Math.min(1, confidence)) : null,
     reasons
