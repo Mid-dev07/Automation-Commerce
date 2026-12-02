@@ -19,6 +19,11 @@ import {
   reconcileSingleQrisOrder,
   reconcilePendingQrisPayments
 } from "../src/order-bot/qris-reconciler.mjs";
+import {
+  isPaddleOcrConfigured,
+  getOcrAutoApproveMaxAmount,
+  runPaddleReceiptOcr
+} from "../src/order-bot/qris-ocr-client.mjs";
 
 function makeQrisTemplate(tag26Value) {
   const body = encodeEmvTlv([
@@ -275,4 +280,50 @@ test("E2E Migration 0017 recycles expired unique codes, blocks duplicate receipt
   const mutRow = sqlite.prepare("SELECT match_status, matched_order_id FROM payment_mutations WHERE mutation_id='mut_email_1'").get();
   assert.equal(mutRow.match_status, "MATCHED");
   assert.equal(mutRow.matched_order_id, "ORD-NEW-2");
+});
+
+test("PaddleOCR client validates HTTPS/SSRF, parses custom OCR payload, and falls back safely on errors", async () => {
+  assert.equal(isPaddleOcrConfigured({ PADDLE_OCR_URL: "https://ocr.seiton.biz.id/ocr/qris-receipt", PADDLE_OCR_SECRET: "sec_123" }), true);
+  assert.equal(isPaddleOcrConfigured({ PADDLE_OCR_URL: "http://127.0.0.1:8080/ocr", PADDLE_OCR_SECRET: "sec_123" }), false);
+  assert.equal(isPaddleOcrConfigured({ PADDLE_OCR_URL: "https://ocr.seiton.biz.id/ocr", PADDLE_OCR_SECRET: "" }), false);
+
+  assert.equal(getOcrAutoApproveMaxAmount({ QRIS_OCR_AUTO_APPROVE_MAX_AMOUNT: "150000" }), 150000);
+  assert.equal(getOcrAutoApproveMaxAmount({ QRIS_OCR_AUTO_APPROVE_MAX_AMOUNT: "" }), null);
+  assert.equal(getOcrAutoApproveMaxAmount({ QRIS_OCR_AUTO_APPROVE_MAX_AMOUNT: "-5" }), null);
+
+  let sentSecret = "";
+  const okRes = await runPaddleReceiptOcr(
+    { PADDLE_OCR_URL: "https://ocr.seiton.biz.id/ocr/qris-receipt", PADDLE_OCR_SECRET: "sec_test_123" },
+    { imageBase64: "AAAA", mimeType: "image/png", expectedAmount: 50007, merchantName: "SEITON", orderId: "ORD-1" },
+    async (_url, init) => {
+      sentSecret = init.headers["X-OCR-Secret"];
+      return new Response(JSON.stringify({
+        ok: true,
+        model_version: "ppocrv4-id-qris-v1",
+        quality_warnings: [],
+        extraction: {
+          amount: 50007,
+          merchant_name: "SEITON STORE",
+          transaction_datetime: "2026-12-02T21:45:10+07:00",
+          transaction_reference: "RRN202612029981",
+          payment_status: "SUCCESS",
+          payer_app: "GoPay",
+          confidence: 0.98
+        }
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+  );
+  assert.equal(sentSecret, "sec_test_123");
+  assert.equal(okRes.status, "EXTRACTED");
+  assert.equal(okRes.engine, "paddleocr");
+  assert.equal(okRes.extraction.amount, 50007);
+  assert.equal(okRes.extraction.payment_status, "SUCCESS");
+
+  const failRes = await runPaddleReceiptOcr(
+    { PADDLE_OCR_URL: "https://ocr.seiton.biz.id/ocr/qris-receipt", PADDLE_OCR_SECRET: "sec_test_123" },
+    { imageBase64: "AAAA", mimeType: "image/png" },
+    async () => new Response("error", { status: 503 })
+  );
+  assert.equal(failRes.status, "FALLBACK");
+  assert.equal(failRes.reason, "PADDLE_OCR_HTTP_503");
 });

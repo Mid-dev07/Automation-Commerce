@@ -74,6 +74,11 @@ import {
   reconcilePendingQrisPayments
 } from "./qris-reconciler.mjs";
 import {
+  isPaddleOcrConfigured,
+  runPaddleReceiptOcr,
+  getOcrAutoApproveMaxAmount
+} from "./qris-ocr-client.mjs";
+import {
   validateWebhookTargetUrl,
   buildPaymentWebhookPayload,
   enqueuePaymentWebhookDeliveries,
@@ -3554,13 +3559,15 @@ function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
-async function runQrisReceiptOcr(env, fileId, mimeType) {
-  if (!env.AI || typeof env.AI.run !== "function") {
-    return { status: "UNAVAILABLE", extraction: {}, evaluation: null, reason: "WORKERS_AI_BINDING_MISSING" };
+async function runQrisReceiptOcr(env, fileId, mimeType, context = {}) {
+  const paddleReady = isPaddleOcrConfigured(env);
+  const workersAiReady = Boolean(env.AI && typeof env.AI.run === "function");
+  if (!paddleReady && !workersAiReady) {
+    return { status: "UNAVAILABLE", engine: "none", extraction: {}, evaluation: null, receiptSha256: "", reason: "OCR_BACKEND_NOT_CONFIGURED" };
   }
   const mime = String(mimeType || "").toLowerCase();
   if (!["image/jpeg","image/png","image/webp"].includes(mime)) {
-    return { status: "UNAVAILABLE", extraction: {}, evaluation: null, reason: "IMAGE_OCR_ONLY_PDF_REQUIRES_MANUAL_REVIEW" };
+    return { status: "UNAVAILABLE", engine: "none", extraction: {}, evaluation: null, receiptSha256: "", reason: "IMAGE_OCR_ONLY_PDF_REQUIRES_MANUAL_REVIEW" };
   }
   const metaResponse = await fetch(TELEGRAM_API + "/bot" + env.TELEGRAM_TOKEN +
     "/getFile?file_id=" + encodeURIComponent(fileId));
@@ -3570,11 +3577,49 @@ async function runQrisReceiptOcr(env, fileId, mimeType) {
   if (!fileResponse.ok) throw new Error("TELEGRAM_PROOF_DOWNLOAD_FAILED");
   const bytes = new Uint8Array(await fileResponse.arrayBuffer());
   if (!bytes.length || bytes.byteLength > 4 * 1024 * 1024) {
-    return { status: "UNAVAILABLE", extraction: {}, evaluation: null, receiptSha256: "", reason: "PROOF_IMAGE_SIZE_LIMIT" };
+    return { status: "UNAVAILABLE", engine: "none", extraction: {}, evaluation: null, receiptSha256: "", reason: "PROOF_IMAGE_SIZE_LIMIT" };
   }
   const shaBuf = await crypto.subtle.digest("SHA-256", bytes);
   const receiptSha256 = Array.from(new Uint8Array(shaBuf), b => b.toString(16).padStart(2, "0")).join("");
-  const image = "data:" + mime + ";base64," + bytesToBase64(bytes);
+  const imageBase64 = bytesToBase64(bytes);
+
+  let paddleFallbackReason = "";
+  if (paddleReady) {
+    const paddle = await runPaddleReceiptOcr(env, {
+      imageBase64,
+      mimeType: mime,
+      expectedAmount: context.expectedAmount ?? null,
+      merchantName: context.merchantName || "",
+      orderId: context.orderId || ""
+    });
+    if (paddle.status === "EXTRACTED") {
+      return {
+        ...paddle,
+        receiptSha256,
+        evaluation: null
+      };
+    }
+    paddleFallbackReason = String(paddle.reason || "PADDLE_OCR_FALLBACK");
+    console.warn(JSON.stringify({
+      level: "warn",
+      event: "paddle_ocr_fallback_to_workers_ai",
+      order_id: String(context.orderId || ""),
+      reason: paddleFallbackReason
+    }));
+  }
+
+  if (!workersAiReady) {
+    return {
+      status: "REVIEW",
+      engine: "paddleocr",
+      extraction: {},
+      evaluation: null,
+      receiptSha256,
+      reason: paddleFallbackReason || "WORKERS_AI_BINDING_MISSING"
+    };
+  }
+
+  const image = "data:" + mime + ";base64," + imageBase64;
   const response = await env.AI.run("@cf/moondream/moondream3.1-9B-A2B", {
     task: "query",
     image,
@@ -3582,11 +3627,11 @@ async function runQrisReceiptOcr(env, fileId, mimeType) {
   });
   const raw = String(response?.answer || response?.response || response?.description || response?.result || "");
   const jsonMatch = raw.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) return { status: "REVIEW", extraction: { raw_text: raw.slice(0, 1200) }, evaluation: null, receiptSha256, reason: "OCR_RESPONSE_NOT_JSON" };
+  if (!jsonMatch) return { status: "REVIEW", engine: "workers_ai", extraction: { raw_text: raw.slice(0, 1200) }, evaluation: null, receiptSha256, reason: "OCR_RESPONSE_NOT_JSON" };
   let extracted;
   try { extracted = JSON.parse(jsonMatch[0]); }
-  catch { return { status: "REVIEW", extraction: { raw_text: raw.slice(0, 1200) }, evaluation: null, receiptSha256, reason: "OCR_JSON_INVALID" }; }
-  return { status: "EXTRACTED", receiptSha256, extraction: {
+  catch { return { status: "REVIEW", engine: "workers_ai", extraction: { raw_text: raw.slice(0, 1200) }, evaluation: null, receiptSha256, reason: "OCR_JSON_INVALID" }; }
+  return { status: "EXTRACTED", engine: "workers_ai", fallbackFrom: paddleFallbackReason || undefined, receiptSha256, extraction: {
     amount: extracted.amount ?? extracted.amount_idr ?? null,
     merchant_name: String(extracted.merchant_name || "").slice(0,100),
     transaction_datetime: String(extracted.transaction_datetime || extracted.transaction_at || "").slice(0,100),
@@ -3780,9 +3825,13 @@ async function handlePaymentProofUpload(env, message, chatId, userId) {
   let ocrStatus = "NOT_RUN";
   let ocrSummary = "OCR tidak diperlukan untuk metode pembayaran ini.";
   if (isQris && qrisPayment) {
-    let ocr = { status: "UNAVAILABLE", extraction: {}, evaluation: null, reason: "OCR_UNAVAILABLE" };
+    let ocr = { status: "UNAVAILABLE", engine: "none", extraction: {}, evaluation: null, reason: "OCR_UNAVAILABLE" };
     try {
-      ocr = await runQrisReceiptOcr(env, fileId, mimeType);
+      ocr = await runQrisReceiptOcr(env, fileId, mimeType, {
+        expectedAmount: Number(qrisPayment.expected_amount),
+        merchantName: String(qrisPayment.merchant_name || ""),
+        orderId
+      });
     } catch (error) {
       console.warn(JSON.stringify({
         level: "warn", event: "qris_receipt_ocr", order_id: orderId,
@@ -3843,6 +3892,9 @@ async function handlePaymentProofUpload(env, message, chatId, userId) {
     const checkedAt = new Date().toISOString();
     const resultJson = JSON.stringify({
       status: ocrStatus,
+      engine: ocr.engine || "workers_ai",
+      model_version: ocr.modelVersion || "",
+      quality_warnings: ocr.qualityWarnings || [],
       reason: isDuplicateProof ? "RECEIPT_FILE_ALREADY_USED" : (ocr.reason || ""),
       extraction: ocr.extraction || {},
       evaluation: evaluation || null
@@ -3869,8 +3921,14 @@ async function handlePaymentProofUpload(env, message, chatId, userId) {
     } catch {}
 
     const moneyText = extractedAmount === null ? "nominal tidak terbaca" : rupiah(extractedAmount);
-    ocrSummary = "Pembacaan otomatis: " + ocrStatus + " (" + moneyText + ").";
+    const engineTag = ocr.engine === "paddleocr" ? " [PaddleOCR]" : "";
+    ocrSummary = "Pembacaan otomatis" + engineTag + ": " + ocrStatus + " (" + moneyText + ").";
+    const ocrMaxAmount = getOcrAutoApproveMaxAmount(env);
+    const withinOcrCap = ocrMaxAmount === null || Number(qrisPayment.expected_amount) <= ocrMaxAmount;
+    const hasQualityWarning = Array.isArray(ocr.qualityWarnings) && ocr.qualityWarnings.length > 0;
     const strictOcrAutoMatch = !isDuplicateProof
+      && !hasQualityWarning
+      && withinOcrCap
       && ocrStatus === "MATCHED"
       && extractedAmount !== null
       && Number(extractedAmount) === Number(qrisPayment.expected_amount)
@@ -5147,7 +5205,8 @@ async function handleAdminMutations(request, env) {
           supports_dynamic_notify: issuerInfo.supportsDynamicNotify,
           note: issuerInfo.note,
           active_pending_qris: Number(pendingCountRow?.c || 0),
-          unmatched_mutations: Number(unmatchedCountRow?.c || 0)
+          unmatched_mutations: Number(unmatchedCountRow?.c || 0),
+          ocr_engine: isPaddleOcrConfigured(env) ? "paddleocr" : "workers_ai"
         }
       });
     } catch {
