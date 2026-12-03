@@ -10,6 +10,7 @@ import {
   dispatchOperationalAlerts,
   dispatchSheetsMirrorOutbox,
   dispatchPaymentWebhookDeliveries,
+  dispatchPendingQrisReconciliation,
   dispatchExpiredUnpaidOrders,
   handleAdminLogin,
   handleAdminWebSessionRevoke,
@@ -23,6 +24,7 @@ import {
   handleAdminActivityAudit,
   handleAdminDashboardExport,
   handleMutationIngest,
+  handleEmailMutationIngest,
   handleAdminMutations,
   handleAdminWebhooks,
   handleAdminVault,
@@ -71,6 +73,14 @@ export default {
     const result = await dispatchSheetsMirrorOutbox(env, 20);
     if (result.claimed) {
       console.log(JSON.stringify({level:"info",event:"sheet_mirror_outbox_batch",cron:controller.cron,...result}));
+    }
+    try {
+      const reconciled = await dispatchPendingQrisReconciliation(env, 25);
+      if (reconciled.matched || reconciled.expiredQris) {
+        console.log(JSON.stringify({level:"info",event:"qris_auto_reconciled",cron:controller.cron,...reconciled}));
+      }
+    } catch (error) {
+      console.warn(JSON.stringify({level:"warn",event:"qris_auto_reconcile_failed",message:String(error?.message||error).slice(0,200)}));
     }
     try {
       const webhooks = await dispatchPaymentWebhookDeliveries(env, 20);
@@ -130,6 +140,9 @@ export default {
     }
     if (request.method === "POST" && url.pathname === "/api/v1/mutations/ingest") {
       return handleMutationIngest(request, env);
+    }
+    if (request.method === "POST" && url.pathname === "/api/v1/mutations/email-ingest") {
+      return handleEmailMutationIngest(request, env);
     }
     if (request.method === "GET" && url.pathname === "/health") {
       const tx = await transactionReadiness(env);

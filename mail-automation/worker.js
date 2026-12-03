@@ -1,6 +1,13 @@
 import { extractVerificationCode } from "./otp-extractor.js";
 import { renderPublicPage } from "./public-page.mjs";
 import {
+  renderBuyerViewerPage,
+  isHtmlBrowserNavigation,
+  extractLegacyMachineViewerAliasId,
+  handleLegacyMachineViewerRedirect,
+  handlePublicViewerGet
+} from "./viewer-page.mjs";
+import {
   MAILBOX_TTL_OPTIONS_SECONDS,
   isAllowedMailboxTtl,
   isMailboxActive,
@@ -46,11 +53,15 @@ import { handleInboundEmail, scheduledCleanup } from "./inbound.mjs";
 
 async function api(request, env, url) {
   if (url.pathname.startsWith("/api/v1/machine/")) {
+    if (isHtmlBrowserNavigation(request) && extractLegacyMachineViewerAliasId(url)) {
+      return handleLegacyMachineViewerRedirect(request, url, env);
+    }
     return handleMachineApi(request, env, url);
   }
   if (request.method === "POST" && url.pathname === "/api/public/mailboxes") return handlePublicMailboxCreate(request, env);
   if (request.method === "POST" && url.pathname === "/api/public/unlock") return handlePublicMailboxUnlock(request, env);
   if (request.method === "GET" && url.pathname === "/api/public/inbox") return handlePublicInboxGet(request, url, env);
+  if (request.method === "POST" && url.pathname === "/api/public/viewer") return handlePublicViewerGet(request, env);
   if (request.method === "POST" && url.pathname === "/api/public/logout") return handlePublicMailboxLogout(request, env);
 
   if (request.method === "GET" && url.pathname === "/api/session") {
@@ -149,6 +160,10 @@ export default {
     if (request.method === "GET" && (url.pathname === "/" || url.pathname.startsWith("/inbox/"))) {
       const nonce = randomHex(32);
       return renderPublicPage(nonce);
+    }
+    if (request.method === "GET" && (url.pathname === "/view" || url.pathname.startsWith("/view/"))) {
+      const nonce = randomHex(32);
+      return renderBuyerViewerPage(nonce);
     }
     if (request.method === "GET" && (url.pathname === "/owner" || url.pathname === "/login")) {
       try { return await handlePanel(request, env); }

@@ -144,6 +144,49 @@ async function messageEncryptionKey(env) {
   return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function buyerViewerHmacKey(env) {
+  if (!env.MAIL_MESSAGE_ENCRYPTION_KEY) {
+    throw new Error("MAIL_MESSAGE_ENCRYPTION_KEY_MISSING");
+  }
+  const raw = base64ToBytes(env.MAIL_MESSAGE_ENCRYPTION_KEY);
+  if (raw.length !== 32) {
+    throw new Error("MAIL_MESSAGE_ENCRYPTION_KEY_INVALID");
+  }
+  return crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+}
+
+async function createBuyerViewerToken(env, aliasId, createdAt) {
+  const safeId = clean(aliasId, 64).toLowerCase();
+  if (!UUID_RE.test(safeId)) throw new Error("VIEWER_ALIAS_ID_INVALID");
+  const key = await buyerViewerHmacKey(env);
+  const sig = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    encoder.encode("seiton-mail-viewer:v1:" + safeId + ":" + String(Number(createdAt) || 0))
+  );
+  return safeId + "." + bytesToHex(new Uint8Array(sig)).slice(0, 32);
+}
+
+function parseBuyerViewerToken(rawToken) {
+  const token = clean(rawToken, 120).toLowerCase();
+  const match = token.match(/^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.([0-9a-f]{32})$/);
+  if (!match) return null;
+  return { aliasId: match[1], mac: match[2], token };
+}
+
+async function verifyBuyerViewerToken(env, rawToken, expectedCreatedAt) {
+  const parsed = parseBuyerViewerToken(rawToken);
+  if (!parsed) return false;
+  const expected = await createBuyerViewerToken(env, parsed.aliasId, expectedCreatedAt);
+  return constantTimeEqual(parsed.token, expected);
+}
+
+function buyerViewerUrl(token) {
+  return PANEL_ORIGIN + "/view/" + encodeURIComponent(String(token || ""));
+}
+
 async function encryptMessagePayload(env, aliasId, payload) {
   const key = await messageEncryptionKey(env);
   const iv = new Uint8Array(12);
@@ -399,6 +442,10 @@ export {
   bytesToBase64,
   base64ToBytes,
   messageEncryptionKey,
+  createBuyerViewerToken,
+  parseBuyerViewerToken,
+  verifyBuyerViewerToken,
+  buyerViewerUrl,
   encryptMessagePayload,
   decryptMessagePayload,
   passwordHash,
