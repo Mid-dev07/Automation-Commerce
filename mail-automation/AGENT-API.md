@@ -133,10 +133,14 @@ Response shape:
     "status": "ACTIVE",
     "created_at": 0,
     "expires_at": 0,
-    "received_count": 0
+    "received_count": 0,
+    "viewer_url": "https://mail.seiton.biz.id/view/<mailbox-uuid>.<hmac>",
+    "inbox_url": "https://mail.seiton.biz.id/view/<mailbox-uuid>.<hmac>"
   }
 }
 ```
+
+Use `viewer_url` (or `inbox_url`) as the buyer-facing read-only OTP inbox link; do not share `/api/v1/machine/*` URLs or Machine API tokens with end users.
 
 ### List messages
 

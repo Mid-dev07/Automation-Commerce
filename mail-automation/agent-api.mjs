@@ -2,9 +2,19 @@ import {
   MAX_BODY_CHARS, DEFAULT_MAILBOX_TTL_SECONDS, UNLIMITED_EXPIRES_AT_MS,
   MACHINE_API_RATE_WINDOW_MS, MACHINE_API_RATE_LIMIT, MACHINE_ALIAS_HOURLY_LIMIT,
   isAllowedMailboxTtl, isMailboxActive, responseJson, clean, randomHex,
-  mailboxAddress, sha256Hex, constantTimeEqual, decryptMessagePayload, readJson
+  mailboxAddress, sha256Hex, constantTimeEqual, decryptMessagePayload, readJson,
+  createBuyerViewerToken, buyerViewerUrl
 } from "./core.mjs";
 import { hasOwner } from "./owner-api.mjs";
+
+async function safeViewerUrl(env, aliasId, createdAt) {
+  if (!env?.MAIL_MESSAGE_ENCRYPTION_KEY) return null;
+  try {
+    return buyerViewerUrl(await createBuyerViewerToken(env, aliasId, createdAt));
+  } catch {
+    return null;
+  }
+}
 
 function parseBearerToken(request) {
   const authorization = request.headers.get("Authorization") || "";
@@ -85,6 +95,7 @@ async function handleMachineAliasCreate(request, env, tokenHash) {
       if (existing.status !== "ACTIVE" || Number(existing.expires_at) <= Date.now()) {
         return responseJson({ ok: false, error: "clientRef sudah pernah dipakai dan aliasnya tidak lagi aktif." }, 409);
       }
+      const viewerUrl = await safeViewerUrl(env, existing.id, existing.created_at);
       return responseJson({
         ok: true,
         reused: true,
@@ -95,7 +106,8 @@ async function handleMachineAliasCreate(request, env, tokenHash) {
           status: existing.status,
           created_at: existing.created_at,
           expires_at: existing.expires_at,
-          received_count: existing.received_count
+          received_count: existing.received_count,
+          ...(viewerUrl ? { viewer_url: viewerUrl, inbox_url: viewerUrl } : {})
         }
       });
     }
@@ -124,6 +136,7 @@ async function handleMachineAliasCreate(request, env, tokenHash) {
     ).bind(id, storedClientRef || null, tokenHash, now)
   ]);
 
+  const viewerUrl = await safeViewerUrl(env, id, now);
   return responseJson({
     ok: true,
     reused: false,
@@ -134,7 +147,8 @@ async function handleMachineAliasCreate(request, env, tokenHash) {
       status: "ACTIVE",
       created_at: now,
       expires_at: expiresAt,
-      received_count: 0
+      received_count: 0,
+      ...(viewerUrl ? { viewer_url: viewerUrl, inbox_url: viewerUrl } : {})
     }
   }, 201);
 }
@@ -165,15 +179,20 @@ async function handleMachineAliasesGet(url, env, tokenHash) {
     "WHERE m.token_hash=? ORDER BY a.created_at DESC,a.id DESC LIMIT ? OFFSET ?"
   ).bind(tokenHash, limit, offset).all();
   const now = Date.now();
-  const aliases = (result.results || []).map((row) => ({
-    id: row.id,
-    email: mailboxAddress(row.slug),
-    label: clean(row.label, 80),
-    status: row.status === "REVOKED" ? "REVOKED" : isMailboxActive(row, now) ? "ACTIVE" : "EXPIRED",
-    created_at: Number(row.created_at),
-    expires_at: Number(row.expires_at),
-    last_received_at: row.last_received_at == null ? null : Number(row.last_received_at),
-    received_count: Number(row.received_count || 0)
+  const aliases = await Promise.all((result.results || []).map(async (row) => {
+    const status = row.status === "REVOKED" ? "REVOKED" : isMailboxActive(row, now) ? "ACTIVE" : "EXPIRED";
+    const viewerUrl = status === "ACTIVE" ? await safeViewerUrl(env, row.id, row.created_at) : null;
+    return {
+      id: row.id,
+      email: mailboxAddress(row.slug),
+      label: clean(row.label, 80),
+      status,
+      created_at: Number(row.created_at),
+      expires_at: Number(row.expires_at),
+      last_received_at: row.last_received_at == null ? null : Number(row.last_received_at),
+      received_count: Number(row.received_count || 0),
+      ...(viewerUrl ? { viewer_url: viewerUrl, inbox_url: viewerUrl } : {})
+    };
   }));
   const total = Number(count?.total || 0);
   return responseJson({
@@ -194,7 +213,7 @@ async function handleMachineMessagesGet(url, env, tokenHash) {
   }
 
   const alias = await env.MAIL_DB.prepare(
-    "SELECT a.id,a.slug,a.status,a.expires_at FROM mail_aliases a " +
+    "SELECT a.id,a.slug,a.status,a.created_at,a.expires_at FROM mail_aliases a " +
     "JOIN mail_machine_aliases m ON m.alias_id=a.id " +
     "WHERE a.id=? AND m.token_hash=? LIMIT 1"
   ).bind(aliasId, tokenHash).first();
@@ -231,10 +250,12 @@ async function handleMachineMessagesGet(url, env, tokenHash) {
   }));
   const last = page[page.length - 1];
 
+  const viewerUrl = await safeViewerUrl(env, alias.id, alias.created_at);
   const mailbox = {
     id: alias.id,
     email: mailboxAddress(alias.slug),
-    expires_at: Number(alias.expires_at)
+    expires_at: Number(alias.expires_at),
+    ...(viewerUrl ? { viewer_url: viewerUrl, inbox_url: viewerUrl } : {})
   };
   return responseJson({
     ok: true,
