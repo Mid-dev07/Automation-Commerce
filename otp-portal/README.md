@@ -28,6 +28,21 @@ Nilai secret tidak boleh dimasukkan ke Git. Namespace Durable Object telah terde
 - Portal tidak boleh membuka inbox hanya berdasarkan alamat email.
 - Email Routing catch-all tetap nonaktif sampai fallback domain, allowlist mailbox, dan QA end-to-end disetujui.
 
+## Pemeriksaan operasional
+
+- `GET /health` tetap memakai respons lama. Nilai `ready` di sini hanya menandakan
+  Worker menjawab, bukan bukti bahwa email masuk.
+- `GET /internal/readiness` memerlukan autentikasi internal yang sama seperti
+  rute internal lain. Tanpa autentikasi yang sah: 401. Dengan autentikasi:
+  200 bila antarmuka binding yang diperlukan tersedia, daftar domain tidak kosong
+  dan kunci enkripsi dapat diimpor; 503 bila pemeriksaan konfigurasi gagal.
+  Respons tidak merinci konfigurasi mana yang gagal. Pemeriksaan ini tidak
+  mengakses data KV, memanggil Durable Object, atau mengirim email.
+- Nilai `inbound_email_routing: "unverified"` selalu dipertahankan. Sebelum
+  mengaktifkan alur OTP, gunakan staging terisolasi dan mailbox sintetis untuk
+  menguji provisioning, penerimaan pesan uji yang diizinkan, rotasi, pencabutan,
+  dan penolakan akses lama. Jangan mengaktifkan routing hanya berdasarkan HTTP 200.
+
 ## Operasional
 
 Jangan mengaktifkan catch-all atau mengubah aturan Email Routing sebagai bagian dari rekonsiliasi source. Uji provisioning, rotate, revoke, dan pembacaan inbox hanya pada mailbox uji sebelum rilis produksi.

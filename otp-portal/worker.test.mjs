@@ -40,3 +40,33 @@ test("deployed OTP portal entrypoint responds ready on GET /health", async () =>
   assert.equal(body.service, "seiton-otp-portal");
   assert.equal(body.status, "ready");
 });
+
+test("OTP readiness is private and checks configuration without touching storage or asserting delivery", async () => {
+  const url = "https://otp.seiton.biz.id/internal/readiness";
+  const unused = () => assert.fail("Storage must not be contacted");
+  const env = {
+    OTP_INTERNAL_SECRET: "local-only-synthetic-fixture",
+    OTP_EMAIL_ENCRYPTION_KEY: Buffer.alloc(32, 42).toString("base64"),
+    MAILBOX_INDEX: { get: unused, idFromName: unused },
+    MUSE_KV: { get: unused, put: unused, list: unused },
+    OTP_KV: { get: unused, put: unused, delete: unused }
+  };
+  const req = () => new Request(url, { headers: { Authorization: "Bearer " + env.OTP_INTERNAL_SECRET } });
+  assert.equal((await worker.fetch(new Request(url), env)).status, 401);
+  assert.equal((await worker.fetch(req(), { ...env, OTP_INTERNAL_SECRET: "" })).status, 401);
+  const config = {
+    ok: true, service: "seiton-otp-portal", configuration_ready: true, inbound_email_routing: "unverified"
+  };
+  const response = await worker.fetch(req(), env);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("Cache-Control"), /no-store/);
+  assert.deepEqual(await response.json(), config);
+  for (const bad of [
+    { MAILBOX_INDEX: undefined }, { OTP_KV: {} }, { MUSE_KV: {} },
+    { OTP_ALLOWED_DOMAINS: " , " }, { OTP_EMAIL_ENCRYPTION_KEY: "bad" }, { OTP_EMAIL_ENCRYPTION_KEY: "" }
+  ]) {
+    const failed = await worker.fetch(req(), { ...env, ...bad });
+    assert.equal(failed.status, 503);
+    assert.deepEqual(await failed.json(), { ...config, ok: false, configuration_ready: false });
+  }
+});

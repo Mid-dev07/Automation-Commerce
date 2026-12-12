@@ -154,6 +154,14 @@ test("Muse CSV (@seiton.my.id + direct linkInbox) syncs MUSE-1 only (not 31B), c
   assert.equal(Number(muse1AfterAdd.active), 1);
   assert.equal(Number(starterAfterAdd.stock), 0, "MUSE-STARTER (31B) stock must remain untouched by 1B sync");
 
+  // The batch can share a millisecond; production breaks ties by random stock_id.
+  // Assign distinct times in this isolated SQLite fixture to exercise FIFO deterministically.
+  sqlite.exec(
+    "UPDATE digital_stock_accounts SET created_at = CASE " +
+    "WHEN rowid = (SELECT MIN(rowid) FROM digital_stock_accounts) THEN '2026-11-30T23:59:58.000Z' " +
+    "ELSE '2026-11-30T23:59:59.000Z' END"
+  );
+
   // Paid MUSE-1 order claims 1 account from muse_starter pool and auto-decrements MUSE-1 stock to 1
   sqlite.exec(
     "INSERT INTO orders(order_id,idempotency_key,created_at,created_ms,channel,customer_id,customer_name,sku,product_name,quantity,unit_price,subtotal,shipping,total,payment_method,status,payment_confirmation_status,updated_at) " +

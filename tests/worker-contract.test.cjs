@@ -437,3 +437,56 @@ test("operational alert delivery never exposes customer identifiers, payment pro
   assert.doesNotMatch(source, /customer_name|customer_id|receipt_file_id|ocr_reference|expected_amount/);
   assert.match(source, /Cocokkan mutasi merchant\/bank sebelum mengambil tindakan/);
 });
+
+function scheduledFixture({ fail = [], ready = true } = {}) {
+  const calls = [];
+  const stage = (name, result) => async () => {
+    calls.push(name);
+    if (fail.includes(name)) throw new Error("fixture interruption");
+    return result;
+  };
+  const source = extractBetween(worker, "async scheduled(controller, env) {", "  async fetch(request, env, ctx) {");
+  const schedule = vm.runInNewContext("({" + source + "}).scheduled", {
+    console: { log() {}, warn() {} },
+    pruneAdminLoginAttempts: stage("login"),
+    pruneAdminWebSessions: stage("sessions"),
+    messagingCoreReady: stage("messagingReady", true),
+    dispatchTelegramMessagingOutbox: stage("telegram", { claimed: 0 }),
+    transactionReadiness: stage("transactions", { ready }),
+    dispatchExpiredUnpaidOrders: stage("expiry", { expired: 0 }),
+    dispatchOperationalAlerts: stage("alerts", { sent: 0 }),
+    dispatchSheetsMirrorOutbox: stage("sheets", { claimed: 0 }),
+    dispatchPendingQrisReconciliation: stage("qris", { matched: 0, expiredQris: 0 }),
+    dispatchPaymentWebhookDeliveries: stage("webhooks", { claimed: 0 })
+  });
+  return { calls, run: () => schedule({ cron: "fixture" }, {}) };
+}
+
+const cronOrder = ["login", "sessions", "messagingReady", "telegram", "transactions",
+  "expiry", "alerts", "sheets", "qris", "webhooks"];
+
+test("healthy scheduler runs each batch once, in order, and respects transaction readiness", async () => {
+  const normal = scheduledFixture();
+  await normal.run();
+  assert.deepEqual(normal.calls, cronOrder);
+  const notReady = scheduledFixture({ ready: false });
+  await notReady.run();
+  assert.deepEqual(notReady.calls, cronOrder.slice(0, 5));
+});
+
+for (const fail of [["telegram"], ["sheets"], ["telegram", "sheets"], ["messagingReady"]]) {
+  test("schedule completes independent batches before reporting interruption: " + fail.join("+"), async () => {
+    const fixture = scheduledFixture({ fail });
+    const affected = fail.map(name => name === "messagingReady" ? "telegram" : name);
+    await assert.rejects(fixture.run(), { message: "Scheduled outbox failure: " + affected.join(", ") });
+    assert.deepEqual(fixture.calls, fail.includes("messagingReady")
+      ? cronOrder.filter(name => name !== "telegram")
+      : cronOrder);
+  });
+}
+
+test("failed messaging batch remains visible without running unavailable transaction jobs", async () => {
+  const fixture = scheduledFixture({ fail: ["telegram"], ready: false });
+  await assert.rejects(fixture.run(), { message: "Scheduled outbox failure: telegram" });
+  assert.deepEqual(fixture.calls, cronOrder.slice(0, 5));
+});

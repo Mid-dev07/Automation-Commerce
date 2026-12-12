@@ -453,7 +453,7 @@ async function handleAliasRevoke(request, env, id) {
   if (!/^[0-9a-f-]{36}$/i.test(id)) return responseJson({ ok: false, error: "ID alias tidak valid." }, 400);
   const now = Date.now();
   await env.MAIL_DB.batch([
-    env.MAIL_DB.prepare("UPDATE mail_aliases SET status='REVOKED' WHERE id=?").bind(id),
+    env.MAIL_DB.prepare("UPDATE mail_aliases SET status='REVOKED',expires_at=MIN(expires_at,?) WHERE id=?").bind(now, id),
     env.MAIL_DB.prepare("DELETE FROM mail_messages WHERE alias_id=?").bind(id),
     env.MAIL_DB.prepare("DELETE FROM mail_machine_aliases WHERE alias_id=?").bind(id)
   ]);

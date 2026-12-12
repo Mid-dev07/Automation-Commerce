@@ -1,3 +1,4 @@
+import vm from "node:vm";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -324,4 +325,228 @@ test("E2E OrderCoordinator.approvePaymentByMutation is idempotent and dispatches
 
   const verify = await verifyWebhookSignature(receivedBody, "whsec_e2e_secret", receivedTs, receivedSig);
   assert.equal(verify.ok, true);
+});
+
+function deliveryFixture(t) {
+  const sqlite = new DatabaseSync(":memory:");
+  t.after(() => sqlite.close());
+  sqlite.exec(fs.readFileSync(new URL("../migrations/0015_payment_mutations_and_webhooks.sql", import.meta.url), "utf8"));
+  const env = {
+    DB: createD1Adapter(sqlite),
+    PAYMENT_WEBHOOK_URL: "https://hooks.example.com/test",
+    PAYMENT_WEBHOOK_SECRET: "unit-test-only"
+  };
+  const enqueue = (id = "ORDER-1") => enqueuePaymentWebhookDeliveries(env, "payment.paid", { external_order_id: id });
+  const saved = () => sqlite.prepare("SELECT * FROM payment_webhook_deliveries").get();
+  const due = () => sqlite.exec("UPDATE payment_webhook_deliveries SET next_attempt_at=''");
+  return { env, enqueue, saved, due, sqlite };
+}
+
+test("payment.paid is enqueued once per order and endpoint, including across replay", async t => {
+  const { env, enqueue, sqlite } = deliveryFixture(t);
+  sqlite.exec("INSERT INTO payment_webhook_endpoints(endpoint_id,name,target_url,signing_secret,created_at,updated_at) VALUES('other','test','https://hooks.example.org/other','test-only','','')");
+  const results = await Promise.all([enqueue(), enqueue()]);
+  assert.equal(results.reduce((n, result) => n + result.enqueued, 0), 2);
+  assert.equal(results.flatMap(result => result.deliveryIds).length, 2);
+  await dispatchPaymentWebhookDeliveries(env, 5, async () => new Response("ok"));
+  assert.equal((await enqueue()).enqueued, 0);
+  assert.equal((await enqueue("ORDER-2")).enqueued, 2);
+});
+
+test("immediate dispatcher and cron share a single claim, including while the send is pending", async t => {
+  const { env, enqueue, saved } = deliveryFixture(t);
+  await enqueue();
+  const sent = [];
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  const transport = async (_url, {headers}) => {
+    sent.push(headers["X-Seiton-Delivery-Id"]);
+    await pending;
+    return new Response("ok");
+  };
+  const runners = [dispatchPaymentWebhookDeliveries(env, 10, transport), dispatchPaymentWebhookDeliveries(env, 20, transport)];
+  await new Promise(resolve => setImmediate(resolve));
+  release();
+  const results = await Promise.all(runners);
+  assert.equal(results.reduce((n, r) => n + r.claimed, 0), 1);
+  assert.deepEqual(sent, [saved().delivery_id]);
+  assert.equal(saved().status, "DELIVERED");
+  assert.equal(saved().attempts, 1);
+});
+
+test("a rejected delivery backs off and retains its ID through a retry", async t => {
+  const { env, enqueue, saved, due } = deliveryFixture(t);
+  await enqueue();
+  const sent = [];
+  const transport = async (_url, {headers}) => {
+    sent.push([headers["X-Seiton-Delivery-Id"], headers["X-Seiton-Attempt"]]);
+    return new Response(null, { status: sent.length === 1 ? 429 : 204 });
+  };
+  await dispatchPaymentWebhookDeliveries(env, 5, transport);
+  assert.equal(saved().status, "PENDING");
+  assert.equal((await dispatchPaymentWebhookDeliveries(env, 5, transport)).claimed, 0);
+  due();
+  await dispatchPaymentWebhookDeliveries(env, 5, transport);
+  assert.deepEqual(sent, [[saved().delivery_id, "1"], [saved().delivery_id, "2"]]);
+  assert.equal(saved().status, "DELIVERED");
+});
+
+test("no retry after lost transport acknowledgement or unrecorded completion", async t => {
+  const { env, enqueue, saved, due, sqlite } = deliveryFixture(t);
+  await enqueue();
+  let sent = 0;
+  const lostAck = async () => { sent++; throw new Error("private mock detail"); };
+  await dispatchPaymentWebhookDeliveries(env, 5, lostAck);
+  assert.equal(saved().status, "FAILED");
+  assert.equal(saved().last_error, "DELIVERY_UNCONFIRMED");
+  due();
+  await dispatchPaymentWebhookDeliveries(env, 5, lostAck);
+  assert.equal(sent, 1);
+  await enqueue("ORDER-2");
+  sqlite.exec("CREATE TRIGGER fail_mark BEFORE UPDATE OF status ON payment_webhook_deliveries WHEN NEW.status='DELIVERED' BEGIN SELECT RAISE(ABORT,'fixture'); END;");
+  const ok = async () => { sent++; return new Response("ok"); };
+  await assert.rejects(dispatchPaymentWebhookDeliveries(env, 5, ok));
+  sqlite.exec("DROP TRIGGER fail_mark");
+  due();
+  await dispatchPaymentWebhookDeliveries(env, 5, ok);
+  assert.equal(sent, 2);
+  const second = sqlite.prepare("SELECT status,last_error FROM payment_webhook_deliveries WHERE order_id='ORDER-2'").get();
+  assert.equal(second.status, "FAILED");
+  assert.equal(second.last_error, "DELIVERY_UNCONFIRMED");
+});
+
+test("a failed queue write is distinct from there being no webhook subscribers", async t => {
+  const { env, enqueue, sqlite } = deliveryFixture(t);
+  sqlite.exec("CREATE TRIGGER fail_write BEFORE INSERT ON payment_webhook_deliveries BEGIN SELECT RAISE(ABORT,'fixture'); END;");
+  assert.equal((await enqueue()).failed, true);
+  delete env.PAYMENT_WEBHOOK_URL;
+  assert.deepEqual(await enqueue(), { enqueued: 0, deliveryIds: [] });
+});
+
+// Use the actual Worker functions with in-memory D1 and injected transports.
+// No Worker startup, network requests or customer data.
+function paymentFixture(t, { fail, product = "DELIVERED", useProductHandler = false } = {}) {
+  const { env, sqlite } = deliveryFixture(t);
+  sqlite.exec(fs.readFileSync(new URL("../migrations/0001_transaction_core.sql", import.meta.url), "utf8"));
+  sqlite.exec(fs.readFileSync(new URL("../migrations/0010_digital_products.sql", import.meta.url), "utf8"));
+  sqlite.exec(`INSERT INTO orders(order_id,channel,customer_id,customer_name,sku,product_name,quantity,
+    unit_price,subtotal,shipping,total,payment_method,status,payment_confirmation_status,created_at,created_ms,updated_at)
+    VALUES ('ORDER-1','TELEGRAM','fixture','fixture','TEST','Example',1,1,1,0,1,'QRIS','DIBAYAR','DISETUJUI','',0,'')`);
+  const order = sqlite.prepare("SELECT * FROM orders").get();
+  const source = fs.readFileSync(new URL("../src/order-bot/handlers.mjs", import.meta.url), "utf8");
+  const funcs = source.slice(source.indexOf("async function runPaidStage("), source.indexOf("function buildQrisReconcilerHooks("))
+    + source.slice(source.indexOf("async function deliverDigitalProductAfterPayment("),
+      source.indexOf(useProductHandler ? "async function rejectPaymentRequest(" : "async function fulfillPaidOrder("));
+  const calls = [];
+  const fn = (name, result) => async () => {
+    calls.push(name);
+    if (name === fail) throw new Error("synthetic private detail");
+    return result;
+  };
+  const operations = vm.runInNewContext(funcs + "\n({ finalizeMutationApproval, deliverDigitalProductAfterPayment })", {
+    console: { error() {}, warn() {} }, PAID_ORDER_STATUSES: ["DIBAYAR"],
+    mirrorTransactionalOrder: fn("mirror", 3), cleanupStoredQrisMessage: fn("cleanup"), invalidateStoreUiCaches: fn("invalidate"),
+    orderToSheetRow: () => [], sendPickupReceipt: fn("receipt"),
+    findOrderTransactional: async () => order,
+    ...(!useProductHandler ? {fulfillPaidOrder:fn("product", product === "NOT_A_DIGITAL_PRODUCT"
+      ? {handled:false, reason:product} : {handled:true, status:product})} : {}),
+    isAccountVaultReady: async () => true,
+    resolveVaultMapping: async () => ({ active: true, auto_deliver: true, product_type: "fixture" }),
+    claimVaultAccountForOrder: fn("reserve", { status: "CLAIMED", alreadyClaimed: product === "HISTORIC",
+      account_id: "not-a-legacy-id", credentials: { email: "test@example.invalid", password: "dummy" } }),
+    sendTelegram: fn("product"), sendVerifiedProductClaimToCustomer: fn("notice", { adminFailures: fail === "admin" ? 1 : 0 }),
+    recordAdminActivity: fn("audit", true), buildPaymentWebhookPayload: () => ({}),
+    enqueuePaymentWebhookDeliveries: fn("enqueue", {enqueued: 1}), dispatchPaymentWebhookDeliveries: fn("dispatch")
+  });
+  return {
+    calls, sqlite, order,
+    finalize: (alreadyApproved = false) => operations.finalizeMutationApproval(env, {...order, alreadyApproved}, {}, {}, "fixture"),
+    deliver: () => operations.deliverDigitalProductAfterPayment(env, order.order_id),
+    saved: stage => sqlite.prepare("SELECT status,payload_json,attempts FROM outbox WHERE event_type=?").get(stage)
+  };
+}
+
+test("receipt failure does not suppress product, notice or payment webhook", async t => {
+  const f = paymentFixture(t, {fail:"receipt"});
+  const result = await f.finalize();
+  assert.equal(result.receiptSent, false);
+  assert.equal(result.stages.product, "DELIVERED");
+  assert.equal(result.stages.notice, "AUTO_DELIVERY_RECORDED");
+  assert.equal(result.webhooksEnqueued, 1);
+  assert.equal(f.saved("PAID_RECEIPT").status, "FAILED");
+  assert.doesNotMatch(f.saved("PAID_RECEIPT").payload_json, /private detail/);
+  const calls = [...f.calls];
+  await f.finalize(true);
+  assert.deepEqual(f.calls, calls);
+});
+
+for (const fail of ["notice", "admin", "product", "enqueue", "mirror", "dispatch"]) {
+  test("confirmed receipt survives an independent interruption: " + fail, async t => {
+    const f = paymentFixture(t, {fail});
+    const result = await f.finalize();
+    assert.equal(result.receiptSent, true);
+    assert.equal(f.saved("PAID_RECEIPT").status, "DONE");
+    if (fail === "product") {
+      assert.equal(result.stages.product, "REVIEW_REQUIRED");
+      assert.equal(result.stages.notice, "HELD");
+      await assert.rejects(f.deliver(), /REVIEW_REQUIRED/);
+      assert.equal(f.calls.filter(c => c === "product").length, 1);
+    } else {
+      assert.equal(result.stages.product, "DELIVERED");
+    }
+    if (fail === "notice" || fail === "admin") assert.equal(result.stages.notice, "REVIEW_REQUIRED");
+    if (fail === "enqueue") assert.equal(result.stages.webhook, "REVIEW_REQUIRED");
+    else assert.equal(result.webhooksEnqueued, 1);
+  });
+}
+
+test("only an explicit stock wait is eligible for a subsequent product attempt", async t => {
+  const f = paymentFixture(t, { product: "WAITING_STOCK" });
+  const result = await f.finalize();
+  assert.equal(result.stages.notice, "NOT_APPLICABLE");
+  assert.equal(f.saved("PAID_PRODUCT").status, "PENDING");
+  await f.deliver();
+  assert.equal(f.saved("PAID_PRODUCT").attempts, 2);
+  assert.equal(f.calls.filter(c => c === "receipt").length, 1);
+});
+
+test("ordinary products still receive claim instructions exactly once", async t => {
+  const f = paymentFixture(t, { product: "NOT_A_DIGITAL_PRODUCT" });
+  assert.equal((await f.finalize()).stages.notice, "SENT");
+  await f.finalize();
+  for (const stage of ["receipt","product","notice"]) assert.equal(f.calls.filter(c => c === stage).length, 1);
+});
+
+test("two product callers cannot reserve twice; vault delivery uses no legacy foreign key", async t => {
+  const f = paymentFixture(t, {useProductHandler:true});
+  const results = await Promise.allSettled([f.deliver(), f.deliver()]);
+  assert.ok(results.some(r => r.value?.status === "DELIVERED"));
+  assert.equal(f.calls.filter(c => c === "reserve").length, 1);
+  assert.equal(f.calls.filter(c => c === "product").length, 1);
+  const state = f.sqlite.prepare("SELECT status,stock_id FROM digital_fulfillments").get();
+  assert.equal(state.status, "DELIVERED");
+  assert.equal(state.stock_id, null);
+  assert.equal((await f.deliver()).status, "ALREADY_DELIVERED");
+  assert.equal(f.calls.filter(c => c === "product").length, 1);
+});
+
+test("unpaid order and historic unconfirmed archive never trigger a delivery", async t => {
+  const f = paymentFixture(t, {useProductHandler:true, product:"HISTORIC"});
+  f.order.status = "DIBATALKAN";
+  await assert.rejects(f.deliver(), /NOT_CONFIRMED/);
+  assert.equal(f.calls.length, 0);
+  f.order.status = "DIBAYAR";
+  await assert.rejects(f.deliver(), /REVIEW_REQUIRED/);
+  assert.ok(!f.calls.includes("product"));
+});
+
+test("an interrupted checkpoint cannot trigger a second delivery", async t => {
+  const f = paymentFixture(t, { useProductHandler:true });
+  f.sqlite.exec("CREATE TRIGGER fail_mark BEFORE INSERT ON digital_fulfillments BEGIN SELECT RAISE(ABORT,'fixture'); END;");
+  const result = await f.finalize();
+  assert.equal(result.stages.product, "REVIEW_REQUIRED");
+  f.sqlite.exec("DROP TRIGGER fail_mark");
+  await assert.rejects(f.deliver(), /REVIEW_REQUIRED/);
+  assert.equal(f.calls.filter(c => c === "product").length, 1);
+  assert.equal(f.saved("PAID_PRODUCT").status, "FAILED");
 });

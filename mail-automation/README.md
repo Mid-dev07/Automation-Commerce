@@ -30,6 +30,25 @@ Mailbox addresses are created on seiton.my.id.
   metadata is retained for a seven-day grace period, then purged. The cleanup cron
   remains every 10 minutes. The general message-retention ceiling remains 30 days.
 
+### Accounting and revocation (no schema migration)
+
+- The message insertion and lifetime counter update share one D1 batch. A retry with
+  the same Message-ID for the same mailbox is a no-op while that message is retained,
+  including at the 100-message limit. A missing Message-ID has no reliable retry key.
+  Deleting old messages does not refund slots. Historical overcounts cannot be safely
+  reconstructed from retained messages and are not automatically changed.
+- For revoked mailboxes, `expires_at` is the effective end of access: the earlier of
+  expiry and revocation. Repeated revocation does not restart the seven-day period.
+  Active mailbox expiry and API field names are unchanged. Older revoked records
+  lack a revocation timestamp: the first cleanup caps any future expiry at that run,
+  allowing up to seven more days rather than purging them immediately.
+- Before release, use isolated staging with synthetic aliases and the existing three
+  migrations. Check one retry, two distinct deliveries racing for the last slot,
+  revocation of a long-lived mailbox and a cleanup cycle. Validate retention with
+  the simulated clock in `node --test tests/mail-automation-inbound.test.mjs`.
+  Verify the rollout before the first production cleanup: reverting the Worker does
+  not restore a shortened expiry or purged data. No production backfill is needed.
+
 ## Runtime and bindings
 
 - Worker: seiton-mail-automation
