@@ -2,12 +2,23 @@ import { newAuditStatement } from "./auth.mjs";
 
 const txt=(v,n)=>String(v??"").trim().slice(0,n);
 function idOf(v){const x=txt(v,50).toLowerCase();if(!/^[a-z0-9][a-z0-9-]{0,49}$/.test(x))throw new Error("ID hanya boleh berisi huruf kecil, angka, dan tanda hubung.");return x;}
-function price(v){const n=Number(v);if(!Number.isSafeInteger(n)||n<0||n>1000000000)throw new Error("Harga harus angka bulat 0–1.000.000.000.");return n;}
+function storedPrice(value) {
+  // Legacy rows can store canonical whole rupiah as TEXT. Never coerce blanks or null.
+  if (typeof value === "string" && /^(?:0|[1-9][0-9]{0,9})$/.test(value)) value = Number(value);
+  return Number.isSafeInteger(value) && value >= 0 && value <= 1_000_000_000 ? value : null;
+}
+function price(value) {
+  // The owner editor sends JSON numbers. Missing values must not become a free offer.
+  if (typeof value !== "number" || storedPrice(value) === null) {
+    throw new Error("Harga wajib diisi dengan angka bulat 0–1.000.000.000.");
+  }
+  return value;
+}
 function parseFeatures(v){try{const x=JSON.parse(v||"[]");return Array.isArray(x)?x:[];}catch{return [];}}
-async function getPricing(env){const [p,a,m]=await Promise.all([env.SITE_DB.prepare("SELECT * FROM site_services ORDER BY sort_order,id").all(),env.SITE_DB.prepare("SELECT * FROM site_addons ORDER BY sort_order,id").all(),env.SITE_DB.prepare("SELECT value,updated_at FROM site_meta WHERE key='pricing_version'").first()]);return {produk:(p.results||[]).map(x=>({id:x.id,nama:x.name,harga:Number(x.price),tersedia:!!x.available,unggulan:!!x.featured,deskripsi:x.description||"",fitur:parseFeatures(x.features_json),pesan:x.message||""})),tambahan:(a.results||[]).map(x=>({id:x.id,nama:x.name,harga:Number(x.price),satuan:x.unit||"",catatan:x.note||""})),updated_at:m?.updated_at||null,version:m?.value||"1"};}
+async function getPricing(env){const [p,a,m]=await Promise.all([env.SITE_DB.prepare("SELECT * FROM site_services ORDER BY sort_order,id").all(),env.SITE_DB.prepare("SELECT * FROM site_addons ORDER BY sort_order,id").all(),env.SITE_DB.prepare("SELECT value,updated_at FROM site_meta WHERE key='pricing_version'").first()]);return {produk:(p.results||[]).map(x=>({id:x.id,nama:x.name,harga:storedPrice(x.price),tersedia:!!x.available,unggulan:!!x.featured,deskripsi:x.description||"",fitur:parseFeatures(x.features_json),pesan:x.message||""})),tambahan:(a.results||[]).map(x=>({id:x.id,nama:x.name,harga:storedPrice(x.price),satuan:x.unit||"",catatan:x.note||""})),updated_at:m?.updated_at||null,version:m?.value||"1"};}
 function auditSnapshot(kind,row){
-  if(kind==="service")return {nama:row.nama,harga:Number(row.harga),tersedia:Boolean(row.tersedia),unggulan:Boolean(row.unggulan)};
-  return {nama:row.nama,harga:Number(row.harga),satuan:row.satuan||""};
+  if(kind==="service")return {nama:row.nama,harga:storedPrice(row.harga),tersedia:Boolean(row.tersedia),unggulan:Boolean(row.unggulan)};
+  return {nama:row.nama,harga:storedPrice(row.harga),satuan:row.satuan||""};
 }
 function buildPricingAudit(kind,beforeRows,afterRows){
   const tracked=kind==="service"?["nama","harga","tersedia","unggulan","deskripsi","fitur","pesan"]:["nama","harga","satuan","catatan"];
@@ -54,8 +65,8 @@ async function savePricing(env,b,clientHash){
     env.SITE_DB.prepare("SELECT * FROM site_services ORDER BY sort_order,id").all(),
     env.SITE_DB.prepare("SELECT * FROM site_addons ORDER BY sort_order,id").all()
   ]);
-  const beforeP=(oldP.results||[]).map(x=>({id:x.id,nama:x.name,harga:Number(x.price),tersedia:!!x.available,unggulan:!!x.featured,deskripsi:x.description||"",fitur:parseFeatures(x.features_json),pesan:x.message||""}));
-  const beforeA=(oldA.results||[]).map(x=>({id:x.id,nama:x.name,harga:Number(x.price),satuan:x.unit||"",catatan:x.note||""}));
+  const beforeP=(oldP.results||[]).map(x=>({id:x.id,nama:x.name,harga:storedPrice(x.price),tersedia:!!x.available,unggulan:!!x.featured,deskripsi:x.description||"",fitur:parseFeatures(x.features_json),pesan:x.message||""}));
+  const beforeA=(oldA.results||[]).map(x=>({id:x.id,nama:x.name,harga:storedPrice(x.price),satuan:x.unit||"",catatan:x.note||""}));
   const afterP=p.map(x=>({id:x.id,nama:x.name,harga:x.price,tersedia:x.available,unggulan:x.featured,deskripsi:x.description,fitur:x.features,pesan:x.message}));
   const afterA=a.map(x=>({id:x.id,nama:x.name,harga:x.price,satuan:x.unit,catatan:x.note}));
   const serviceAudit=buildPricingAudit("service",beforeP,afterP);

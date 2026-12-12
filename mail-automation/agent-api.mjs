@@ -324,7 +324,7 @@ async function handleMachineAliasRevoke(request, env, id, tokenHash) {
 
   const now = Date.now();
   await env.MAIL_DB.batch([
-    env.MAIL_DB.prepare("UPDATE mail_aliases SET status='REVOKED' WHERE id=?").bind(id),
+    env.MAIL_DB.prepare("UPDATE mail_aliases SET status='REVOKED',expires_at=MIN(expires_at,?) WHERE id=?").bind(now, id),
     env.MAIL_DB.prepare("DELETE FROM mail_messages WHERE alias_id=?").bind(id)
   ]);
   return responseJson({ ok: true, revoked_at: now });

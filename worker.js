@@ -48,14 +48,23 @@ export default {
     } catch {
       console.warn(JSON.stringify({ level:"warn", event:"admin_web_session_cleanup_failed" }));
     }
-    if (await messagingCoreReady(env)) {
-      const messaging = await dispatchTelegramMessagingOutbox(env, 20);
-      if (messaging.claimed) {
-        console.log(JSON.stringify({level:"info",event:"messaging_outbox_batch",cron:controller.cron,...messaging}));
+    // Surface failed outbox batches only after unrelated scheduled tasks finish.
+    const failedBatches = [];
+    function reportBatchFailures() {
+      if (failedBatches.length) throw new Error("Scheduled outbox failure: " + failedBatches.join(", "));
+    }
+    try {
+      if (await messagingCoreReady(env)) {
+        const messaging = await dispatchTelegramMessagingOutbox(env, 20);
+        if (messaging.claimed) {
+          console.log(JSON.stringify({level:"info",event:"messaging_outbox_batch",cron:controller.cron,...messaging}));
+        }
       }
+    } catch {
+      failedBatches.push("telegram");
     }
     const state = await transactionReadiness(env);
-    if (!state.ready) return;
+    if (!state.ready) return reportBatchFailures();
     try {
       const expired = await dispatchExpiredUnpaidOrders(env);
       if (expired.expired) {
@@ -70,9 +79,13 @@ export default {
     } catch(error) {
       console.warn(JSON.stringify({level:"warn",event:"operational_alerts_failed",message:String(error?.message||error).slice(0,200)}));
     }
-    const result = await dispatchSheetsMirrorOutbox(env, 20);
-    if (result.claimed) {
-      console.log(JSON.stringify({level:"info",event:"sheet_mirror_outbox_batch",cron:controller.cron,...result}));
+    try {
+      const result = await dispatchSheetsMirrorOutbox(env, 20);
+      if (result.claimed) {
+        console.log(JSON.stringify({level:"info",event:"sheet_mirror_outbox_batch",cron:controller.cron,...result}));
+      }
+    } catch {
+      failedBatches.push("sheets");
     }
     try {
       const reconciled = await dispatchPendingQrisReconciliation(env, 25);
@@ -84,12 +97,13 @@ export default {
     }
     try {
       const webhooks = await dispatchPaymentWebhookDeliveries(env, 20);
-      if (webhooks.claimed) {
+      if (webhooks.claimed || webhooks.failed) {
         console.log(JSON.stringify({level:"info",event:"payment_webhook_batch",cron:controller.cron,...webhooks}));
       }
     } catch (error) {
       console.warn(JSON.stringify({level:"warn",event:"payment_webhook_dispatch_failed",message:String(error?.message||error).slice(0,200)}));
     }
+    reportBatchFailures();
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);

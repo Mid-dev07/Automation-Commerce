@@ -288,7 +288,7 @@ async function dispatchOperationalAlerts(env) {
   if (!env.DB) return { enabled:true, sent:0, reason:"D1_BINDING_MISSING" };
   const checkedAt = Date.now();
   const twoHoursAgo = new Date(checkedAt - 2 * 60 * 60 * 1000).toISOString();
-  const [mirrorResult, stalledMirrorResult, paymentResult] = await Promise.all([
+  const [mirrorResult, stalledMirrorResult, paymentResult, held] = await Promise.all([
     env.DB.prepare(
       "SELECT COUNT(*) AS total FROM outbox WHERE status='FAILED' " +
       "AND event_type IN ('SHEET_MIRROR','CATALOG_MIRROR')"
@@ -301,9 +301,16 @@ async function dispatchOperationalAlerts(env) {
     env.DB.prepare(
       "SELECT COUNT(*) AS total FROM orders WHERE payment_confirmation_status='MENUNGGU_VERIFIKASI' " +
       "AND payment_requested_at<>'' AND julianday('now')-julianday(payment_requested_at)>=(2.0/24.0)"
+    ).first(),
+    env.DB.prepare(
+      "SELECT COUNT(DISTINCT aggregate_id) AS total FROM outbox " +
+      "WHERE event_type IN ('PAID_RECEIPT','PAID_PRODUCT','PAID_NOTICE') " +
+      "AND (status='FAILED' OR (status='PROCESSING' AND julianday('now')-julianday(available_at)>=1.0/96.0))"
     ).first()
   ]);
   const alerts = [
+    { key:"paid_order_review", count:Number(held?.total||0),
+      message:"⚠️ Seiton: "+Number(held?.total||0)+" pesanan terbayar perlu diperiksa. Cocokkan status pengiriman dan resi sebelum mengirim ulang." },
     { key:"failed_mirror", count:Number(mirrorResult?.total||0),
       message:"⚠️ Seiton: ada "+Number(mirrorResult?.total||0)+" pekerjaan mirror Google Sheets berstatus FAILED. D1 tetap sumber data utama; periksa antrean dan rekonsiliasi SKU sebelum retry." },
     { key:"stalled_mirror", count:Number(stalledMirrorResult?.total||0),
@@ -1402,6 +1409,7 @@ async function sendVerifiedProductClaimToCustomer(env, customerId, orderRow, rec
   }
 
   const admins = String(env.ADMIN_CHAT_ID || "").split(",").map(v => v.trim()).filter(Boolean);
+  let adminFailures = 0;
   for (const adminId of admins) {
     try {
       const adminCaption = [
@@ -1436,9 +1444,11 @@ async function sendVerifiedProductClaimToCustomer(env, customerId, orderRow, rec
         }
       }
     } catch (err) {
+      adminFailures++;
       console.warn(JSON.stringify({ level: "warn", event: "verified_claim_admin_notify_failed", order_id: orderId, message: String(err?.message || err).slice(0, 120) }));
     }
   }
+  return { adminFailures };
 }
 
 async function handleClaimProductBot(env, ctx, query, orderId) {
@@ -4200,9 +4210,25 @@ function digitalStockCoordinator(env, category) {
 
 async function deliverDigitalProductAfterPayment(env, orderId) {
   const order = await findOrderTransactional(env, String(orderId || ""));
-  if (!order) return { handled: false, reason: "ORDER_NOT_FOUND" };
+  if (!order) throw new Error("ORDER_NOT_FOUND");
+  if (!PAID_ORDER_STATUSES.includes(String(order.status || "").toUpperCase()) ||
+      String(order.payment_confirmation_status || "").toUpperCase() !== "DISETUJUI") {
+    throw new Error("DIGITAL_PAYMENT_NOT_CONFIRMED");
+  }
+  return runPaidStage(env, String(order.order_id), "PAID_PRODUCT", () => fulfillPaidOrder(env, order));
+}
+
+async function fulfillPaidOrder(env, order) {
   const sku = String(order.sku || "").toUpperCase();
 
+  // A waiting-stock notice failure is not a product send. Keep the product
+  // eligible for the normal restock path, without repeating the receipt.
+  async function waitingNotice(target, message) {
+    try { await sendTelegram(env, target, message); }
+    catch {
+      console.warn(JSON.stringify({ level:"warn", event:"waiting_stock_notice_failed", order_id:order.order_id }));
+    }
+  }
   // Primary path: Multi-product Account Vault (0016) with permanent sold archive
   if (await isAccountVaultReady(env.DB)) {
     const mapping = await resolveVaultMapping(env.DB, sku);
@@ -4214,6 +4240,9 @@ async function deliverDigitalProductAfterPayment(env, orderId) {
         return { handled: true, status: "ALREADY_DELIVERED" };
       }
 
+      if (existingFulfillment && existingFulfillment.status !== "WAITING_STOCK") {
+        throw new Error("PREVIOUS_DELIVERY_UNCONFIRMED");
+      }
       const claim = await claimVaultAccountForOrder(env, {
         sku,
         orderId: String(order.order_id),
@@ -4222,6 +4251,7 @@ async function deliverDigitalProductAfterPayment(env, orderId) {
         salePrice: Number(order.total || 0),
         actor: "system:auto-deliver"
       });
+      if (claim?.alreadyClaimed) throw new Error("PREVIOUS_DELIVERY_UNCONFIRMED");
       await invalidateStoreUiCaches(env);
       const legacyCat = mapping.product_type === "muse_1b" ? "muse_starter" : mapping.product_type;
       const now = new Date().toISOString();
@@ -4230,14 +4260,14 @@ async function deliverDigitalProductAfterPayment(env, orderId) {
         await env.DB.prepare(
           "INSERT INTO digital_fulfillments(order_id,category,status,updated_at) VALUES(?,?,'WAITING_STOCK',?) " +
           "ON CONFLICT(order_id) DO UPDATE SET status='WAITING_STOCK',updated_at=excluded.updated_at"
-        ).bind(String(order.order_id), legacyCat, now).run().catch(() => {});
+        ).bind(String(order.order_id), legacyCat, now).run();
         const buyerText = "Pembayaran pesanan " + order.order_id +
           " sudah dikonfirmasi. Stok akun sedang disiapkan dan pesanan masuk antrean prioritas. " +
           "Admin akan menindaklanjuti maksimal 15 menit.";
-        await sendTelegram(env, String(order.customer_id), buyerText);
+        await waitingNotice(String(order.customer_id), buyerText);
         const targets = String(env.ADMIN_CHAT_ID || "").split(",").map(v => v.trim()).filter(Boolean);
         for (const target of targets) {
-          await sendTelegram(env, target,
+          await waitingNotice(target,
             "🚨 STOK VAULT KOSONG\nProduk: " + mapping.product_type + " (" + mapping.sku + ")" +
             "\nOrder: " + order.order_id + "\nPembeli: " + String(order.customer_name || "-") +
             "\nSegera tambahkan stok di Web Admin Vault / muke.py lalu jalankan /approve " + order.order_id);
@@ -4293,11 +4323,15 @@ async function deliverDigitalProductAfterPayment(env, orderId) {
         ].join("\n"));
       }
 
-      await env.DB.prepare(
-        "INSERT INTO digital_fulfillments(order_id,category,status,stock_id,delivery_attempts,claimed_at,delivered_at,updated_at) " +
-        "VALUES(?,?,'DELIVERED',?,1,?,?,?) " +
-        "ON CONFLICT(order_id) DO UPDATE SET status='DELIVERED',delivery_attempts=digital_fulfillments.delivery_attempts+1,delivered_at=excluded.delivered_at,updated_at=excluded.updated_at"
-      ).bind(String(order.order_id), legacyCat, claim.account_id, now, now, now).run().catch(() => {});
+      // stock_id references digital_stock_accounts (legacy), NOT account_inventory.
+      // Vault references remain in account_sold_archive, keyed by order_id.
+      const saved = await env.DB.prepare(
+        "INSERT INTO digital_fulfillments(order_id,category,status,delivery_attempts,claimed_at,delivered_at,updated_at) " +
+        "VALUES(?,?,'DELIVERED',1,?,?,?) " +
+        "ON CONFLICT(order_id) DO UPDATE SET status='DELIVERED',delivery_attempts=digital_fulfillments.delivery_attempts+1,delivered_at=excluded.delivered_at,updated_at=excluded.updated_at " +
+        "WHERE digital_fulfillments.status='WAITING_STOCK'"
+      ).bind(String(order.order_id), legacyCat, now, now, now).run();
+      if (Number(saved.meta?.changes) !== 1) throw new Error("DELIVERY_MARK_UNCONFIRMED");
 
       await recordAdminActivity(env, {
         actorChannel: "telegram",
@@ -4321,10 +4355,10 @@ async function deliverDigitalProductAfterPayment(env, orderId) {
       const buyerText = "Pembayaran pesanan " + order.order_id +
         " sudah dikonfirmasi. Stok akun sedang disiapkan dan pesanan masuk antrean prioritas. " +
         "Admin akan menindaklanjuti maksimal 15 menit.";
-      await sendTelegram(env, String(order.customer_id), buyerText);
+      await waitingNotice(String(order.customer_id), buyerText);
       const targets = String(env.ADMIN_CHAT_ID || "").split(",").map(v => v.trim()).filter(Boolean);
       for (const target of targets) {
-        await sendTelegram(env, target,
+        await waitingNotice(target,
           "🚨 STOK DIGITAL KOSONG\nKategori: " + category +
           "\nOrder: " + order.order_id + "\nPembeli: " + String(order.customer_name || "-") +
           "\nSegera masukkan stok dengan /addstock " + category +
@@ -4335,6 +4369,7 @@ async function deliverDigitalProductAfterPayment(env, orderId) {
     if (claim.status === "DELIVERED") {
       return { handled: true, status: "ALREADY_DELIVERED" };
     }
+    if (claim.alreadyClaimed) throw new Error("PREVIOUS_DELIVERY_UNCONFIRMED");
     const creds = claim.credentials || {};
     if (!creds.email || (!creds.linkInbox && !creds.password)) {
       throw new Error("DIGITAL_STOCK_CLAIM_INVALID");
@@ -4395,7 +4430,7 @@ async function deliverDigitalProductAfterPayment(env, orderId) {
       }
       await sendTelegram(env, String(order.customer_id), lines.join("\n"));
     }
-    await markDigitalDeliveredD1(env.DB, order.order_id);
+    if (!(await markDigitalDeliveredD1(env.DB, order.order_id))) throw new Error("DELIVERY_MARK_UNCONFIRMED");
     await recordAdminActivity(env, {
       actorChannel: "telegram",
       actorId: "system:digital-fulfillment",
@@ -4955,36 +4990,110 @@ async function dispatchTelegramMessagingOutbox(env, limit = 20) {
 }
 
 
+// D1 outbox (0001) has a unique (event_type, aggregate_id) key. Unlike
+// Sheet mirrors, a Telegram send must NOT be re-leased after interruption:
+// PROCESSING or FAILED can mean that the recipient already got the message.
+// Store only outcome codes here. Never persist message bodies or credentials.
+async function runPaidStage(env, orderId, stage, perform) {
+  const now = new Date().toISOString();
+  const claim = await env.DB.prepare(
+    `INSERT INTO outbox(event_type,aggregate_id,payload_json,status,attempts,available_at,created_at)
+     VALUES(?,?,'{}','PROCESSING',1,?,?)
+     ON CONFLICT(event_type,aggregate_id) DO UPDATE SET
+       status='PROCESSING', attempts=outbox.attempts+1, available_at=excluded.available_at,
+       processed_at=NULL, payload_json='{}'
+     WHERE outbox.event_type='PAID_PRODUCT' AND outbox.status='PENDING'
+     RETURNING id, attempts`
+  ).bind(stage, orderId, now, now).first();
+  if (!claim) {
+    const previous = await env.DB.prepare(
+      "SELECT status,payload_json FROM outbox WHERE event_type=? AND aggregate_id=?"
+    ).bind(stage, orderId).first();
+    if (previous?.status !== "DONE") throw new Error("PAID_STAGE_REVIEW_REQUIRED");
+    const status = JSON.parse(previous.payload_json).outcome;
+    if (!status) throw new Error("PAID_STAGE_REVIEW_REQUIRED");
+    return { status: status === "DELIVERED" ? "ALREADY_DELIVERED" : status,
+      handled: status !== "NOT_A_DIGITAL_PRODUCT", replay: true };
+  }
+
+  let result;
+  try {
+    result = await perform();
+  } catch {
+    result = { status: "REVIEW_REQUIRED" };
+  }
+  const outcome = result?.status || result?.reason || "REVIEW_REQUIRED";
+  const review = outcome === "REVIEW_REQUIRED" || outcome === "ORDER_NOT_FOUND";
+  const waiting = stage === "PAID_PRODUCT" && outcome === "WAITING_STOCK";
+  const saved = await env.DB.prepare(
+    `UPDATE outbox SET status=?, payload_json=?, processed_at=?
+     WHERE id=? AND status='PROCESSING' AND attempts=?`
+  ).bind(review ? "FAILED" : waiting ? "PENDING" : "DONE",
+    JSON.stringify({ outcome }), new Date().toISOString(), claim.id, claim.attempts).run();
+  if (Number(saved.meta?.changes) !== 1 || review) throw new Error("PAID_STAGE_REVIEW_REQUIRED");
+  return result;
+}
+
 async function finalizeMutationApproval(env, approved, candidate, parsed, actor) {
-  let receiptSent = false;
-  let webhooksEnqueued = 0;
-  if (!approved.alreadyApproved) {
-    await mirrorTransactionalOrder(env, approved);
-    await Promise.allSettled([
-      cleanupStoredQrisMessage(env, String(approved.order_id)),
-      invalidateStoreUiCaches(env)
-    ]);
+  if (approved.alreadyApproved) return { receiptSent: false, webhooksEnqueued: 0, stages: {} };
+  const orderId = String(approved.order_id);
+  const customerId = String(approved.customer_id);
+  const code = String(approved.receipt_code);
+  const stages = {};
+  // Approval has committed. A downstream failure must not turn it into an
+  // APPROVAL_FAILED response or suppress an independent delivery.
+  async function attempt(name, perform) {
     try {
-      const row = orderToSheetRow(approved);
-      await sendPickupReceipt(env, String(approved.customer_id), row, String(approved.order_id), String(approved.receipt_code));
-      let autoDelivered = false;
-      try {
-        const delivered = await deliverDigitalProductAfterPayment(env, String(approved.order_id));
-        autoDelivered = Boolean(delivered?.handled && (delivered.status === "DELIVERED" || delivered.status === "ALREADY_DELIVERED"));
-      } catch {}
-      await sendVerifiedProductClaimToCustomer(env, String(approved.customer_id), row, String(approved.receipt_code), { actor, autoDelivered });
-      receiptSent = true;
-    } catch (error) {
-      console.error(JSON.stringify({ level: "error", event: "mutation_receipt_delivery", order_id: approved.order_id, message: String(error?.message || error).slice(0, 200) }));
-    }
-    const webhookPayload = buildPaymentWebhookPayload("payment.paid", approved, candidate, parsed);
-    const queued = await enqueuePaymentWebhookDeliveries(env, "payment.paid", webhookPayload);
-    webhooksEnqueued = queued.enqueued;
-    if (queued.enqueued > 0) {
-      await dispatchPaymentWebhookDeliveries(env, 10).catch(() => {});
+      const result = await perform();
+      stages[name] = result.status || result.reason || "REVIEW_REQUIRED";
+      return result;
+    } catch {
+      stages[name] = "REVIEW_REQUIRED";
+      console.error(JSON.stringify({ level: "error", event: "paid_stage_review", order_id: orderId, stage: name }));
+      return null;
     }
   }
-  return { receiptSent, webhooksEnqueued };
+  const cleanup = await Promise.allSettled([
+    mirrorTransactionalOrder(env, approved),
+    cleanupStoredQrisMessage(env, orderId),
+    invalidateStoreUiCaches(env)
+  ]);
+  stages.mirror = cleanup[0].status === "fulfilled" && cleanup[0].value ? "SYNCED" : "QUEUED";
+  const receipt = await attempt("receipt", () => runPaidStage(env, orderId, "PAID_RECEIPT", async () => {
+    await sendPickupReceipt(env, customerId, orderToSheetRow(approved), orderId, code);
+    return { status: "SENT" };
+  }));
+  await attempt("product", () => deliverDigitalProductAfterPayment(env, orderId));
+  const autoDelivered = ["DELIVERED", "ALREADY_DELIVERED"].includes(stages.product);
+  if (autoDelivered || stages.product === "NOT_A_DIGITAL_PRODUCT") {
+    await attempt("notice", () => runPaidStage(env, orderId, "PAID_NOTICE", async () => {
+      const report = await sendVerifiedProductClaimToCustomer(env, customerId, orderToSheetRow(approved), code, { actor, autoDelivered });
+      if (report?.adminFailures) throw new Error("NOTICE_INCOMPLETE");
+      return { status: autoDelivered ? "AUTO_DELIVERY_RECORDED" : "SENT" };
+    }));
+  } else {
+    // Waiting / setup flows already notify their recipients. Never advertise
+    // an uncertain delivery as ready for a second manual handoff.
+    stages.notice = stages.product === "REVIEW_REQUIRED" ? "HELD" : "NOT_APPLICABLE";
+  }
+  const hooks = await attempt("webhook", async () => {
+    const payload = buildPaymentWebhookPayload("payment.paid", approved, candidate, parsed);
+    const queued = await enqueuePaymentWebhookDeliveries(env, "payment.paid", payload);
+    if (queued.failed) throw new Error("WEBHOOK_ENQUEUE_FAILED");
+    return { status: queued.enqueued ? "QUEUED" : "NO_NEW_TARGETS", enqueued: queued.enqueued };
+  });
+  const review = Object.values(stages).includes("REVIEW_REQUIRED");
+  await recordAdminActivity(env, {
+    actorChannel: "telegram", actorId: "system:payment",
+    action: review ? "PAID_ORDER_REVIEW_REQUIRED" : "PAID_ORDER_FINALIZED",
+    resourceType: "order", resourceId: orderId, summary: stages
+  }).catch(() => {});
+  if (hooks?.enqueued) {
+    await dispatchPaymentWebhookDeliveries(env, 10).catch(() => {
+      console.warn(JSON.stringify({level:"warn",event:"payment_webhook_dispatch_failed"}));
+    });
+  }
+  return { receiptSent: receipt?.status === "SENT", webhooksEnqueued: hooks?.enqueued || 0, stages };
 }
 
 function buildQrisReconcilerHooks() {
@@ -5065,9 +5174,10 @@ async function processParsedMutationRecord(env, auth, parsed, dedupeKey) {
     return json({ ok: true, status: "UNMATCHED", reason: "ORDER_EXPIRED", mutation_id: mutationId });
   }
 
+  const actor = "qris-mutation:" + auth.deviceId;
+  let approved;
   try {
-    const actor = "qris-mutation:" + auth.deviceId;
-    const approved = await approvePaymentByMutationTransactional(
+    approved = await approvePaymentByMutationTransactional(
       env,
       String(candidate.order_id),
       { mutationId, sourceApp: parsed.sourceApp, amount: parsed.amount },
@@ -5076,19 +5186,6 @@ async function processParsedMutationRecord(env, auth, parsed, dedupeKey) {
     await env.DB.prepare(
       "UPDATE payment_mutations SET match_status='MATCHED', matched_order_id=?, match_note='AUTO_APPROVED', processed_at=? WHERE mutation_id=?"
     ).bind(String(candidate.order_id), new Date().toISOString(), mutationId).run();
-
-    const { receiptSent, webhooksEnqueued } = await finalizeMutationApproval(env, approved, candidate, parsed, actor);
-
-    return json({
-      ok: true,
-      status: "MATCHED",
-      mutation_id: mutationId,
-      order_id: String(approved.order_id),
-      receipt_code: String(approved.receipt_code || ""),
-      already_approved: Boolean(approved.alreadyApproved),
-      receipt_sent: receiptSent,
-      webhooks_enqueued: webhooksEnqueued
-    });
   } catch (error) {
     const errMsg = String(error?.message || error).slice(0, 200);
     await env.DB.prepare(
@@ -5096,6 +5193,24 @@ async function processParsedMutationRecord(env, auth, parsed, dedupeKey) {
     ).bind(String(candidate.order_id), errMsg, new Date().toISOString(), mutationId).run();
     return json({ ok: false, status: "APPROVAL_FAILED", mutation_id: mutationId, error: errMsg }, 409);
   }
+
+  // The mutation is already MATCHED. A downstream fault must never demote it.
+  const { receiptSent, webhooksEnqueued, stages } = await finalizeMutationApproval(env, approved, candidate, parsed, actor)
+    .catch(() => {
+      console.error(JSON.stringify({ level: "error", event: "paid_finalization_interrupted", order_id: approved.order_id }));
+      return { receiptSent: false, webhooksEnqueued: 0, stages: { finalization: "REVIEW_REQUIRED" } };
+    });
+  return json({
+    ok: true,
+    status: "MATCHED",
+    mutation_id: mutationId,
+    order_id: String(approved.order_id),
+    receipt_code: String(approved.receipt_code || ""),
+    already_approved: Boolean(approved.alreadyApproved),
+    receipt_sent: receiptSent,
+    webhooks_enqueued: webhooksEnqueued,
+    post_payment: stages
+  });
 }
 
 async function handleMutationIngest(request, env) {

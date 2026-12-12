@@ -161,34 +161,28 @@ export async function enqueuePaymentWebhookDeliveries(env, eventType, payload) {
   if (!targets.length || !env?.DB) return { enqueued: 0, deliveryIds: [] };
   const now = new Date().toISOString();
   const rawPayload = JSON.stringify(payload);
-  const deliveryIds = [];
-  const statements = [];
-  for (const target of targets) {
-    const deliveryId = "whd_" + crypto.randomUUID().replace(/-/g, "").slice(0, 20);
-    deliveryIds.push(deliveryId);
-    statements.push(
-      env.DB.prepare(
-        `INSERT INTO payment_webhook_deliveries
-          (delivery_id, endpoint_id, order_id, event_type, target_url, payload_json, status, attempts, max_attempts, next_attempt_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, 5, ?, ?, ?)`
-      ).bind(
-        deliveryId,
-        target.endpointId,
-        clean(payload?.external_order_id || "TEST", 120),
-        clean(eventType, 64),
-        target.targetUrl,
-        rawPayload,
-        now,
-        now,
-        now
-      )
-    );
-  }
+  const orderId = clean(payload?.external_order_id, 120);
+  const event = clean(eventType, 64);
+  const deduplicate = event === "payment.paid" && Boolean(orderId);
+  // The existence check and insert share one write statement. Preserve existing
+  // delivery IDs (also for failed or delivered notifications) across replay.
+  const ids = targets.map(() => "whd_" + crypto.randomUUID().replace(/-/g, "").slice(0, 20));
+  const statements = targets.map((target, index) => env.DB.prepare(
+    `INSERT INTO payment_webhook_deliveries
+       (delivery_id, endpoint_id, order_id, event_type, target_url, payload_json, status, attempts, max_attempts, next_attempt_at, created_at, updated_at)
+     SELECT ?, ?, ?, ?, ?, ?, 'PENDING', 0, 5, ?, ?, ?
+     WHERE ? = 0 OR NOT EXISTS (
+       SELECT 1 FROM payment_webhook_deliveries
+       WHERE order_id = ? AND event_type = ? AND (endpoint_id = ? OR target_url = ?)
+     )`
+  ).bind(ids[index], target.endpointId, orderId || "TEST", event, target.targetUrl,
+    rawPayload, now, now, now, deduplicate ? 1 : 0, orderId, event, target.endpointId, target.targetUrl));
   try {
-    await env.DB.batch(statements);
+    const results = await env.DB.batch(statements);
+    const deliveryIds = ids.filter((_, index) => Number(results[index]?.meta?.changes) === 1);
     return { enqueued: deliveryIds.length, deliveryIds };
   } catch {
-    return { enqueued: 0, deliveryIds: [] };
+    return { enqueued: 0, deliveryIds: [], failed: true };
   }
 }
 
@@ -210,6 +204,7 @@ export async function deliverSingleWebhook(targetUrl, secret, eventType, rawBody
   try {
     const response = await fetchImpl(check.url, {
       method: "POST",
+      signal: AbortSignal.timeout(15000),
       headers: {
         "Content-Type": "application/json",
         "User-Agent": "Seiton-Webhook/1.0",
@@ -233,60 +228,57 @@ export async function deliverSingleWebhook(targetUrl, secret, eventType, rawBody
 export async function dispatchPaymentWebhookDeliveries(env, limit = 20, fetchImpl = fetch) {
   if (!env?.DB) return { claimed: 0, delivered: 0, failed: 0 };
   const nowIso = new Date().toISOString();
-  let rows = [];
-  try {
-    const res = await env.DB.prepare(
-      `SELECT delivery_id, endpoint_id, event_type, target_url, payload_json, attempts, max_attempts
-       FROM payment_webhook_deliveries
-       WHERE status = 'PENDING' AND (next_attempt_at = '' OR next_attempt_at <= ?)
-       ORDER BY created_at ASC LIMIT ?`
-    ).bind(nowIso, Math.max(1, Math.min(50, Number(limit) || 20))).all();
-    rows = res?.results || [];
-  } catch {
-    return { claimed: 0, delivered: 0, failed: 0 };
-  }
+  // Migration 0015 only permits PENDING, FAILED and DELIVERED. A PENDING
+  // entry marked DISPATCHING is reserved, never reclaimed after a timeout:
+  // the receiver might have already processed it. Escalate for review.
+  const expired = await env.DB.prepare(
+    `UPDATE payment_webhook_deliveries
+     SET status='FAILED', last_error='DELIVERY_UNCONFIRMED', updated_at=?
+     WHERE status='PENDING' AND last_error='DISPATCHING' AND next_attempt_at<=?`
+  ).bind(nowIso, nowIso).run();
+  const { results: rows = [] } = await env.DB.prepare(
+    `SELECT delivery_id, endpoint_id, event_type, target_url, payload_json, attempts, max_attempts
+     FROM payment_webhook_deliveries
+     WHERE status='PENDING' AND last_error<>'DISPATCHING' AND next_attempt_at<=?
+     ORDER BY created_at ASC LIMIT ?`
+  ).bind(nowIso, Math.max(1, Math.min(50, Number(limit) || 20))).all();
 
+  let claimed = 0;
   let delivered = 0;
-  let failed = 0;
+  let failed = Number(expired.meta?.changes || 0);
   for (const row of rows) {
-    const nextAttempt = Number(row.attempts || 0) + 1;
-    const maxAttempts = Number(row.max_attempts || 5);
     const secret = await resolveSigningSecret(env, String(row.endpoint_id));
-    if (!secret) {
-      await env.DB.prepare(
-        "UPDATE payment_webhook_deliveries SET status='FAILED', attempts=?, last_error='SECRET_UNAVAILABLE', updated_at=? WHERE delivery_id=?"
-      ).bind(nextAttempt, nowIso, row.delivery_id).run();
-      failed++;
-      continue;
-    }
-    const result = await deliverSingleWebhook(
-      row.target_url,
-      secret,
-      row.event_type,
-      row.payload_json,
-      row.delivery_id,
-      nextAttempt,
-      fetchImpl
-    );
+    // Claim one job immediately before sending, not an entire batch. The
+    // attempt predicate also fences workers with stale reads after a retry.
+    const started = new Date();
+    const claim = await env.DB.prepare(
+      `UPDATE payment_webhook_deliveries
+       SET attempts=attempts+1, last_error='DISPATCHING', next_attempt_at=?, updated_at=?
+       WHERE delivery_id=? AND status='PENDING' AND last_error<>'DISPATCHING'
+         AND attempts=? AND attempts<max_attempts AND next_attempt_at<=?`
+    ).bind(new Date(started.getTime() + 300000).toISOString(), started.toISOString(),
+      row.delivery_id, row.attempts, nowIso).run();
+    if (Number(claim.meta?.changes) !== 1) continue;
+    claimed++;
+    const attempt = Number(row.attempts) + 1;
+    const result = secret
+      ? await deliverSingleWebhook(row.target_url, secret, row.event_type, row.payload_json, row.delivery_id, attempt, fetchImpl)
+      : { ok: false, status: 0, error: "SECRET_UNAVAILABLE" };
     const doneIso = new Date().toISOString();
-    if (result.ok) {
-      await env.DB.prepare(
-        "UPDATE payment_webhook_deliveries SET status='DELIVERED', attempts=?, last_http_status=?, last_error='', delivered_at=?, updated_at=? WHERE delivery_id=?"
-      ).bind(nextAttempt, result.status, doneIso, doneIso, row.delivery_id).run();
-      delivered++;
-    } else if (nextAttempt >= maxAttempts) {
-      await env.DB.prepare(
-        "UPDATE payment_webhook_deliveries SET status='FAILED', attempts=?, last_http_status=?, last_error=?, updated_at=? WHERE delivery_id=?"
-      ).bind(nextAttempt, result.status || null, result.error, doneIso, row.delivery_id).run();
-      failed++;
-    } else {
-      const backoffSec = WEBHOOK_BACKOFF_SECONDS[Math.min(nextAttempt - 1, WEBHOOK_BACKOFF_SECONDS.length - 1)];
-      const retryAt = new Date(Date.now() + backoffSec * 1000).toISOString();
-      await env.DB.prepare(
-        "UPDATE payment_webhook_deliveries SET status='PENDING', attempts=?, last_http_status=?, last_error=?, next_attempt_at=?, updated_at=? WHERE delivery_id=?"
-      ).bind(nextAttempt, result.status || null, result.error, retryAt, doneIso, row.delivery_id).run();
-      failed++;
-    }
+    const retry = !result.ok && result.status > 0 && attempt < Number(row.max_attempts);
+    const backoff = WEBHOOK_BACKOFF_SECONDS[Math.min(attempt - 1, WEBHOOK_BACKOFF_SECONDS.length - 1)];
+    const retryAt = retry ? new Date(Date.now() + backoff * 1000).toISOString() : "";
+    const status = result.ok ? "DELIVERED" : retry ? "PENDING" : "FAILED";
+    const error = !result.status && secret ? "DELIVERY_UNCONFIRMED" : result.error;
+    const saved = await env.DB.prepare(
+      `UPDATE payment_webhook_deliveries
+       SET status=?, last_http_status=?, last_error=?, next_attempt_at=?, delivered_at=?, updated_at=?
+       WHERE delivery_id=? AND status='PENDING' AND last_error='DISPATCHING' AND attempts=?`
+    ).bind(status, result.status || null, error, retryAt, result.ok ? doneIso : "", doneIso,
+      row.delivery_id, attempt).run();
+    if (Number(saved.meta?.changes) !== 1) throw new Error("WEBHOOK_COMPLETION_UNCONFIRMED");
+    if (result.ok) delivered++;
+    else failed++;
   }
-  return { claimed: rows.length, delivered, failed };
+  return { claimed, delivered, failed };
 }

@@ -334,10 +334,34 @@ async function ensureLegacyMailbox(env, email, mailboxId) {
   return { stub, active: true, legacy: true };
 }
 
+// Configuration only: never enumerate mailboxes or contact storage or routing.
+async function portalConfigurationReady(env) {
+  const hasMethods = (binding, names) => names.every((name) => typeof binding?.[name] === "function");
+  if (!hasMethods(env.MAILBOX_INDEX, ["get", "idFromName"]) ||
+      !hasMethods(env.OTP_KV, ["get", "put", "delete"]) ||
+      !hasMethods(env.MUSE_KV, ["get", "put", "list"]) ||
+      !allowedDomains(env).length) return false;
+  try {
+    await otpEncryptionKey(env);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function internalRequest(request, env, url) {
   const authorization = request.headers.get("Authorization") || "";
   if (!env.OTP_INTERNAL_SECRET || !constantTimeEqual(authorization, "Bearer " + env.OTP_INTERNAL_SECRET)) {
     return json({ ok: false, error: "Unauthorized." }, 401);
+  }
+  if (request.method === "GET" && url.pathname === "/internal/readiness") {
+    const configured = await portalConfigurationReady(env);
+    return json({
+      ok: configured,
+      service: "seiton-otp-portal",
+      configuration_ready: configured,
+      inbound_email_routing: "unverified"
+    }, configured ? 200 : 503);
   }
   if (request.method === "GET" && url.pathname === "/internal/mailboxes") {
     const list = await env.MUSE_KV.list({ prefix: "otp:mailbox:", limit: 1000 });
