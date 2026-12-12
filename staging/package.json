@@ -1,0 +1,10 @@
+{
+  "name": "seiton-isolated-staging-check",
+  "private": true,
+  "scripts": { "test": "node runtime-check.cjs" },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "miniflare": "5.20261208.1",
+    "wrangler": "4.173.1"
+  }
+}
